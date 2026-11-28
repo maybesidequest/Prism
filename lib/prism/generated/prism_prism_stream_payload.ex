@@ -13,6 +13,7 @@ defmodule Prism.PrismStreamPayload do
           payload: String.t(),
           action: String.t(),
           batch_id: String.t(),
+          shard_count: integer() | nil,
           action_id: String.t() | nil,
           metadata: Prism.PrismStreamMetadata.t() | nil,
           hub_name: String.t() | nil,
@@ -21,7 +22,8 @@ defmodule Prism.PrismStreamPayload do
           message_id: String.t() | nil,
           __uf__: [{non_neg_integer(), Protox.Types.tag(), binary()}]
         }
-  defstruct action_id: nil,
+  defstruct shard_count: nil,
+            action_id: nil,
             metadata: nil,
             targets: [],
             payload: "",
@@ -47,6 +49,7 @@ defmodule Prism.PrismStreamPayload do
                 {:metadata, 9, :proto3_optional, {:oneof, :_metadata},
                  {:message, Prism.PrismStreamMetadata}},
                 {:payload, 7, :optional, {:scalar, ""}, :string},
+                {:shard_count, 11, :proto3_optional, {:oneof, :_shard_count}, :int32},
                 {:shard_index, 4, :proto3_optional, {:oneof, :_shard_index}, :int32},
                 {:targets, 8, :repeated, :unpacked, {:message, Prism.PrismTarget}}
               ],
@@ -80,6 +83,7 @@ defmodule Prism.PrismStreamPayload do
       @doc false
       def encode_internal!(msg) do
         {[], 0}
+        |> encode_shard_count(msg)
         |> encode_action_id(msg)
         |> encode_metadata(msg)
         |> encode_hub_name(msg)
@@ -93,6 +97,27 @@ defmodule Prism.PrismStreamPayload do
         |> encode_unknown_fields(msg)
       end
     )
+
+    defp encode_shard_count({acc, acc_size}, msg) do
+      case :erlang.map_get(:shard_count, msg) do
+        nil ->
+          {acc, acc_size}
+
+        child_field_value ->
+          (
+            value = child_field_value
+
+            value_bytes =
+              if value >= 0 do
+                Protox.Varint.encode(:erlang.band(value, 4_294_967_295))
+              else
+                Protox.Varint.encode(:erlang.band(value, 18_446_744_073_709_551_615))
+              end
+          )
+
+          {["X", value_bytes | acc], acc_size + 1 + byte_size(value_bytes)}
+      end
+    end
 
     defp encode_action_id({acc, acc_size}, msg) do
       case :erlang.map_get(:action_id, msg) do
@@ -271,6 +296,7 @@ defmodule Prism.PrismStreamPayload do
     (
       defp encode_diagnose!(%{__struct__: __MODULE__} = msg) do
         Protox.Encode.find_invalid_field!(msg, [
+          {:shard_count, &encode_shard_count/2, nil},
           {:action_id, &encode_action_id/2, nil},
           {:metadata, &encode_metadata/2, Prism.PrismStreamMetadata},
           {:hub_name, &encode_hub_name/2, nil},
@@ -339,6 +365,16 @@ defmodule Prism.PrismStreamPayload do
 
           <<0::5, _wire_type::3, _rest::binary>> ->
             raise %Protox.IllegalTagError{}
+
+          <<"X", 0::1, varint_value::7, rest::binary>> ->
+            value = varint_value
+            msg = %{msg | shard_count: value}
+            parse_key_value(rest, msg)
+
+          <<"X", bytes::binary>> ->
+            {value, rest} = Protox.Decode.parse_int32(bytes)
+            msg = %{msg | shard_count: value}
+            parse_key_value(rest, msg)
 
           <<"R", bytes::binary>> ->
             {delimited, rest} = Protox.Decode.parse_delimited(bytes)

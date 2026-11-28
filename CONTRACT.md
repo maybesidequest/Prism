@@ -46,6 +46,7 @@ message PrismStreamPayload {
   repeated PrismTarget targets = 8;
   optional PrismStreamMetadata metadata = 9;
   optional string action_id = 10;
+  optional int32 shard_count = 11; // how many jobs batch_id was split into
 }
 ```
 
@@ -176,9 +177,27 @@ Once a batch is fully processed (or hits maximum retries), Prism writes a CloudE
       "channel_id": "string",
       "guild_id": "string"
     }
+  ],
+  "shard_index": 0,
+  "shard_count": 2,
+  "pending": [
+    {
+      "webhook_id": "1234567890",
+      "reason": "rate_limited",
+      "channel_id": "string",
+      "guild_id": "string"
+    }
   ]
 }
 ```
+
+### Shard Callbacks
+
+Without `shard_count`, a `success` callback must list every target of the batch in `message_ids` and `failures`. The consumer rejects one that does not.
+
+`shard_index`, `shard_count` and `pending` are sent together, and only when the job carried `shard_count` and either `shard_count` is greater than 1 or a target was postponed. Each shard then reports its own targets. The batch is complete once all `shard_count` shards have reported and together they name every target.
+
+`pending` lists targets postponed before sending because their rate limit resets too far ahead. Each one reports later in its own `partial_retry` callback. For `edit` and `delete`, a pending entry also repeats the target's `message_id`.
 
 ### Error Types
 

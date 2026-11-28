@@ -246,7 +246,7 @@ defmodule Prism.Helpers do
     if action == "delete" do
       nil
     else
-      Map.merge(content, Map.get(target, "overrides", %{}))
+      Map.merge(content, Map.get(target, "overrides") || %{})
     end
   end
 

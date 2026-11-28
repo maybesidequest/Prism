@@ -22,7 +22,8 @@ defmodule Prism.FanoutBroadway.Batch do
           String.t() | nil,
           map(),
           String.t() | nil,
-          integer()
+          integer(),
+          integer() | nil
         ) :: :ok
   def process_batch(
         action,
@@ -34,7 +35,8 @@ defmodule Prism.FanoutBroadway.Batch do
         parent_message_id,
         _payload_metadata,
         root_hub_id,
-        shard_index
+        shard_index,
+        shard_count \\ nil
       ) do
     include_parent_message_id = Prism.Config.callback_include_parent_message_id?()
 
@@ -56,7 +58,7 @@ defmodule Prism.FanoutBroadway.Batch do
     defer_threshold = Prism.Config.rate_limit_defer_threshold_ms()
     batch_max_concurrency = Prism.Config.batch_max_concurrency()
 
-    {targets_to_process, preflight_done_targets, _preflight_deferred_targets} =
+    {targets_to_process, preflight_done_targets, deferred_outcomes} =
       if preflight_enabled do
         case Prism.FanoutBroadway.Preflight.run(targets, action, batch_id) do
           {:ok, preflights} ->
@@ -72,7 +74,7 @@ defmodule Prism.FanoutBroadway.Batch do
                   :not_found ->
                     case pf.preflight.rate_limit do
                       {:blocked, ttl} when ttl > defer_threshold ->
-                        {r_acc, [%{pf | delay_ms: ttl} | d_acc], dn_acc}
+                        {r_acc, [Map.put(pf, :delay_ms, ttl) | d_acc], dn_acc}
 
                       _ ->
                         {[pf | r_acc], d_acc, dn_acc}
@@ -82,46 +84,58 @@ defmodule Prism.FanoutBroadway.Batch do
 
             parent_msg_id = if action == "execute", do: parent_message_id, else: nil
 
-            for pf <- deferred do
-              target = pf.target
-              webhook_id = Map.get(target, "webhook_id")
-              message_id = Map.get(target, "message_id")
+            deferred_outcomes =
+              Enum.map(deferred, fn pf ->
+                target = pf.target
+                webhook_id = Map.get(target, "webhook_id")
+                message_id = Map.get(target, "message_id")
 
-              base_url =
-                "#{Prism.Config.discord_base_url()}/api/webhooks/#{webhook_id}/#{Map.get(target, "webhook_token")}"
+                base_url =
+                  "#{Prism.Config.discord_base_url()}/api/webhooks/#{webhook_id}/#{Map.get(target, "webhook_token")}"
 
-              thread_id = Map.get(target, "thread_id")
+                thread_id = Map.get(target, "thread_id")
 
-              case Prism.DiscordWorker.HTTP.build_request(action, base_url, message_id, thread_id) do
-                {:ok, method, url} ->
-                  body =
-                    case Helpers.merge_overrides(discord_payload, target, action) do
-                      nil -> nil
-                      merged -> Jason.encode_to_iodata!(merged)
+                case Prism.DiscordWorker.HTTP.build_request(
+                       action,
+                       base_url,
+                       message_id,
+                       thread_id
+                     ) do
+                  {:ok, method, url} ->
+                    body =
+                      case Helpers.merge_overrides(discord_payload, target, action) do
+                        nil -> nil
+                        merged -> Jason.encode_to_iodata!(merged)
+                      end
+
+                    case Prism.DiscordWorker.Retry.spawn_retry(
+                           action,
+                           target,
+                           method,
+                           url,
+                           [{"Content-Type", "application/json"}],
+                           body,
+                           webhook_id,
+                           message_id,
+                           batch_id,
+                           pf.delay_ms,
+                           1,
+                           parent_msg_id,
+                           :rate_limited
+                         ) do
+                      :ok ->
+                        {:pending, Map.put(target_info(target), "reason", "rate_limited")}
+
+                      {:error, _} ->
+                        {:failed, failure_info(target, {:rate_limited, pf.delay_ms})}
                     end
 
-                  Prism.DiscordWorker.Retry.spawn_retry(
-                    action,
-                    target,
-                    method,
-                    url,
-                    [{"Content-Type", "application/json"}],
-                    body,
-                    webhook_id,
-                    message_id,
-                    batch_id,
-                    pf.delay_ms,
-                    1,
-                    parent_msg_id,
-                    :rate_limited
-                  )
+                  {:error, reason} ->
+                    {:failed, failure_info(target, reason)}
+                end
+              end)
 
-                {:error, _} ->
-                  :ok
-              end
-            end
-
-            {ready, done, []}
+            {ready, done, deferred_outcomes}
 
           {:error, _reason} ->
             {targets, [], []}
@@ -294,42 +308,24 @@ defmodule Prism.FanoutBroadway.Batch do
               _ -> {:error, :task_crashed}
             end
 
-          webhook_id = Map.get(target, "webhook_id") || "unknown"
-          conn_id = Map.get(target, "connection_id")
-          hub_id = Map.get(target, "hub_id")
-          channel_id = Map.get(target, "channel_id")
-          guild_id = Map.get(target, "guild_id")
-
-          base_info = %{
-            "webhook_id" => webhook_id,
-            "message_id" => Map.get(target, "message_id"),
-            "connection_id" => conn_id,
-            "hub_id" => hub_id,
-            "channel_id" => channel_id,
-            "guild_id" => guild_id
-          }
-
-          base_info = :maps.filter(fn _, v -> v != nil end, base_info)
-
           case worker_result do
             {:ok, msg_id} ->
+              base_info = target_info(target)
+
               succ_info =
                 if msg_id, do: Map.put(base_info, "message_id", msg_id), else: base_info
 
               {[succ_info | succ_acc], fail_acc}
 
             {:error, reason} ->
-              {error_string, error_type, extra} = Prism.ErrorMapping.to_error_info(reason)
-
-              fail_info =
-                base_info
-                |> Map.put("error", error_string)
-                |> Map.put("error_type", error_type)
-                |> Map.merge(extra)
-
-              {succ_acc, [fail_info | fail_acc]}
+              {succ_acc, [failure_info(target, reason) | fail_acc]}
           end
         end)
+
+      # Targets postponed before fan-out are not in the results above. One that
+      # could not be scheduled has failed; the rest report later.
+      pending = for {:pending, entry} <- deferred_outcomes, do: entry
+      failures = Enum.reduce(deferred_outcomes, failures, &add_deferred_failure/2)
 
       ok_count = length(successes)
       fail_count = length(failures)
@@ -358,6 +354,8 @@ defmodule Prism.FanoutBroadway.Batch do
         message_ids: Enum.reverse(successes),
         failures: Enum.reverse(failures)
       }
+
+      payload_map = put_shard_fields(payload_map, shard_index, shard_count, pending)
 
       payload_map =
         if is_binary(parent_message_id) and parent_message_id != "" and
@@ -457,7 +455,8 @@ defmodule Prism.FanoutBroadway.Batch do
         parent_message_id,
         metadata,
         hub_id,
-        shard_index
+        shard_index,
+        shard_count \\ nil
       ) do
     case Task.Supervisor.start_child(Prism.TaskSup, fn ->
            Prism.AsyncBatchCounter.increment()
@@ -473,7 +472,8 @@ defmodule Prism.FanoutBroadway.Batch do
                parent_message_id,
                metadata,
                hub_id,
-               shard_index
+               shard_index,
+               shard_count
              )
            rescue
              e ->
@@ -491,7 +491,8 @@ defmodule Prism.FanoutBroadway.Batch do
                    parent_message_id,
                    metadata,
                    hub_id,
-                   shard_index
+                   shard_index,
+                   shard_count
                  )
 
                Prism.DelayedQueue.enqueue(payload, 5_000)
@@ -517,7 +518,8 @@ defmodule Prism.FanoutBroadway.Batch do
             parent_message_id,
             metadata,
             hub_id,
-            shard_index
+            shard_index,
+            shard_count
           )
 
         Prism.DelayedQueue.enqueue(payload, 200)
@@ -532,7 +534,8 @@ defmodule Prism.FanoutBroadway.Batch do
          parent_message_id,
          metadata,
          hub_id,
-         shard_index
+         shard_index,
+         shard_count
        ) do
     %{
       "action" => action,
@@ -542,9 +545,50 @@ defmodule Prism.FanoutBroadway.Batch do
       "message_id" => parent_message_id,
       "metadata" => metadata,
       "hub_id" => hub_id,
-      "shard_index" => shard_index
+      "shard_index" => shard_index,
+      "shard_count" => shard_count
     }
   end
+
+  defp target_info(target) do
+    %{
+      "webhook_id" => Map.get(target, "webhook_id") || "unknown",
+      "message_id" => Map.get(target, "message_id"),
+      "connection_id" => Map.get(target, "connection_id"),
+      "hub_id" => Map.get(target, "hub_id"),
+      "channel_id" => Map.get(target, "channel_id"),
+      "guild_id" => Map.get(target, "guild_id")
+    }
+    |> Map.reject(fn {_key, value} -> is_nil(value) end)
+  end
+
+  defp failure_info(target, reason) do
+    {error_string, error_type, extra} = Prism.ErrorMapping.to_error_info(reason)
+
+    target
+    |> target_info()
+    |> Map.put("error", error_string)
+    |> Map.put("error_type", error_type)
+    |> Map.merge(extra)
+  end
+
+  defp add_deferred_failure({:failed, entry}, failures), do: [entry | failures]
+  defp add_deferred_failure({:pending, _entry}, failures), do: failures
+
+  # The bot expects one callback to cover the whole batch unless it carries
+  # shard_count. Send the shard fields when it cannot: the batch was split into
+  # several jobs, or some targets will only report later. A job without
+  # shard_count comes from an older producer and keeps the old callback.
+  defp put_shard_fields(payload_map, shard_index, shard_count, pending)
+       when is_integer(shard_count) and (shard_count > 1 or pending != []) do
+    Map.merge(payload_map, %{
+      shard_index: shard_index,
+      shard_count: shard_count,
+      pending: pending
+    })
+  end
+
+  defp put_shard_fields(payload_map, _shard_index, _shard_count, _pending), do: payload_map
 
   defp store_reply_index(parent_message_id, successes) when is_binary(parent_message_id) do
     prism_prefix = Prism.Config.prism_prefix()

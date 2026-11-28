@@ -301,7 +301,8 @@ defmodule Prism.FanoutBroadway do
                   parent_message_id,
                   metadata,
                   hub_id,
-                  shard_index
+                  shard_index,
+                  payload.shard_count
                 )
               else
                 max_async = Prism.Config.max_async_batches()
@@ -318,7 +319,8 @@ defmodule Prism.FanoutBroadway do
                     parent_message_id,
                     metadata,
                     hub_id,
-                    shard_index
+                    shard_index,
+                    payload.shard_count
                   )
                 else
                   Logger.warning(

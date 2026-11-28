@@ -31,4 +31,7 @@ message PrismStreamPayload {
   repeated PrismTarget targets = 8;
   optional PrismStreamMetadata metadata = 9;
   optional string action_id = 10;
+  // How many jobs batch_id was split into. Prism reports it back with
+  // shard_index so the bot can accept each shard's callback on its own.
+  optional int32 shard_count = 11;
 }

@@ -349,13 +349,13 @@ defmodule Prism.FanoutBroadway.Batch do
 
               {[succ_info | succ_acc], fail_acc, later_acc}
 
-            # Channels mode takes the rate-limit token at send time, so a target
-            # that would have been postponed before fan-out is postponed here
-            # instead. Its retry is scheduled and reports on its own, as before.
-            # Only jobs with shard_count can report pending; older ones keep
-            # reporting it as a transient failure.
-            {:error, {:rate_limited, _delay_ms}}
-            when not is_nil(sequencer) and is_integer(shard_count) ->
+            # A target can also be postponed at send time: channels mode takes
+            # the rate-limit token then, and in either mode a send that waited
+            # for its bucket checks again and may find a long wait. Its retry is
+            # scheduled and reports on its own, as for one postponed before
+            # fan-out. Only jobs with shard_count can report pending; older ones
+            # keep reporting it as a transient failure.
+            {:error, {:rate_limited, _delay_ms}} when is_integer(shard_count) ->
               entry = target |> target_info() |> Map.put("reason", "rate_limited")
               {succ_acc, fail_acc, [entry | later_acc]}
 

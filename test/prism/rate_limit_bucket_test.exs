@@ -18,6 +18,9 @@ defmodule Prism.RateLimit.BucketTest do
     # Clean up rate-limit bucket keys from prior runs.
     Prism.TestRedis.delete_matching(redix, "prism:rl:*")
 
+    # Some tests set a global rate limit; it must not hold up the next file.
+    on_exit(fn -> Prism.Helpers.redix_command(["DEL", Bucket.global_key()]) end)
+
     %{redix: redix}
   end
 

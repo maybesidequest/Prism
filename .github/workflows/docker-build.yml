@@ -1,11 +1,15 @@
 name: Docker Build & Publish
 
-# Two ways in:
+# Three ways in:
 # - CI calls it on every push to main, in parallel with the checks. It pushes
 #   only the commit tag; CI moves staging to it once every check passes.
-# - Release dispatches it with a version tag. The release commit only bumps the
-#   version in mix.exs, so the image of the commit before it, which CI already
-#   tested, is promoted instead of rebuilding.
+# - Release dispatches it on main with a version tag. The release commit only
+#   bumps the version in mix.exs, so the image of the commit before it, which CI
+#   already tested, is promoted instead of rebuilding.
+# - Dispatched by hand on any other branch with a version tag, it waits for CI
+#   to pass on the branch head (its pull request run), builds that commit and
+#   deploys it. This runs a change on an environment before it is merged; point
+#   the overlay back at a main image to undo it.
 on:
   workflow_call:
   workflow_dispatch:
@@ -33,6 +37,7 @@ jobs:
     outputs:
       environment: ${{ steps.vars.outputs.environment }}
       version_tag: ${{ steps.vars.outputs.version_tag }}
+      mode: ${{ steps.vars.outputs.mode }}
       parent: ${{ steps.parent.outputs.parent }}
     steps:
       - name: Checkout Code
@@ -54,9 +59,13 @@ jobs:
           [[ "$environment" == "prod" || "$environment" == "staging" ]] || { echo "environment must be prod or staging" >&2; exit 1; }
           echo "environment=${environment}" >> "$GITHUB_OUTPUT"
           echo "version_tag=${INPUT_VERSION_TAG}" >> "$GITHUB_OUTPUT"
+          # main releases promote a tested image; any other branch builds its head.
+          if [[ "$GITHUB_REF" == "refs/heads/main" ]]; then mode=promote; else mode=build; fi
+          echo "mode=${mode}" >> "$GITHUB_OUTPUT"
 
       - name: Wait for CI on the commit before the release
         id: parent
+        if: steps.vars.outputs.mode == 'promote'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -79,6 +88,27 @@ jobs:
             sleep 15
           done
           echo "Timed out waiting for CI on ${parent}." >&2
+          exit 1
+
+      - name: Wait for CI on the branch head
+        if: steps.vars.outputs.mode == 'build'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for _ in $(seq 1 80); do
+            run="$(gh run list -R "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" \
+              --json status,conclusion --jq '.[0] // {} | "\(.status // "none") \(.conclusion // "")"')"
+            case "$run" in
+              "completed success") echo "CI passed for ${GITHUB_SHA}."; exit 0 ;;
+              completed*) echo "CI did not pass for ${GITHUB_SHA} (${run}); not deploying it." >&2; exit 1 ;;
+              # A run can take a moment to appear after a push.
+              none*) echo "No CI run for ${GITHUB_SHA} yet; waiting." ;;
+              *) echo "CI for ${GITHUB_SHA} is ${run}; waiting." ;;
+            esac
+            sleep 15
+          done
+          echo "Timed out waiting for CI on ${GITHUB_SHA}. CI runs on pull requests, so the branch needs one." >&2
           exit 1
 
   image:
@@ -122,8 +152,45 @@ jobs:
           cache-to: type=registry,ref=ghcr.io/maybesidequest/prism:buildcache,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true
           tags: ghcr.io/maybesidequest/prism:${{ github.sha }}
 
+  # Same build as the image job, for a branch head dispatched by hand. Kept
+  # apart so the path CI takes on main is untouched.
+  branch_image:
+    needs: plan
+    if: needs.plan.outputs.mode == 'build'
+    runs-on: arc-runner-set
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Log in to the Container registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+        with:
+          driver: remote
+          endpoint: tcp://buildkitd.arc-runners.svc:1234
+          driver-opts: |
+            cacert=/etc/buildkit/client/ca.crt
+            cert=/etc/buildkit/client/tls.crt
+            key=/etc/buildkit/client/tls.key
+            servername=buildkitd.arc-runners.svc
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          cache-from: type=registry,ref=ghcr.io/maybesidequest/prism:buildcache
+          tags: ghcr.io/maybesidequest/prism:${{ github.sha }}
+
   promote:
     needs: plan
+    if: needs.plan.outputs.mode == 'promote'
     runs-on: ubuntu-26.04
     steps:
       - name: Log in to the Container registry
@@ -141,12 +208,17 @@ jobs:
           docker buildx imagetools create --tag "${repo}:${GITHUB_SHA}" "${repo}:${PARENT}"
 
   deploy:
-    needs: [plan, promote]
+    needs: [plan, promote, branch_image]
+    # One of promote and branch_image is always skipped, so say which must pass.
+    if: >-
+      ${{ !cancelled() && needs.plan.result == 'success' &&
+      (needs.promote.result == 'success' || needs.branch_image.result == 'success') }}
     uses: ./.github/workflows/gitops-deploy.yml
     with:
       environment: ${{ needs.plan.outputs.environment }}
       sha: ${{ github.sha }}
-      float_tag: latest
+      # latest stays on releases from main.
+      float_tag: ${{ needs.plan.outputs.mode == 'promote' && 'latest' || 'branch' }}
       version_tag: ${{ needs.plan.outputs.version_tag }}
     secrets:
       GITOPS_PAT: ${{ secrets.GITOPS_PAT }}

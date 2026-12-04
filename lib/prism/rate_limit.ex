@@ -49,7 +49,7 @@ defmodule Prism.RateLimit do
         Bucket.update(webhook_id, method_str, limit, remaining, reset_at_ms)
 
       nil ->
-        :ok
+        Bucket.clear_probe(webhook_id, method_str)
     end
 
     :ok
@@ -90,7 +90,7 @@ defmodule Prism.RateLimit do
           InvalidRequestTracker.record_invalid()
 
           if Prism.Config.congestion_control_enabled?(),
-            do: Prism.CongestionWindow.record_4xx()
+            do: Prism.CongestionWindow.record_4xx(webhook_id)
         end
       end
     end

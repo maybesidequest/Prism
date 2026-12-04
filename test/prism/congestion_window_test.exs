@@ -120,4 +120,50 @@ defmodule Prism.CongestionWindowTest do
     assert CongestionWindow.safety_window() == 10.0
     assert CongestionWindow.window_size() == 10
   end
+
+  describe "per-webhook cap on the 4xx budget" do
+    test "errors from a few webhooks leave the window open" do
+      # 165 errors would clamp the window, but 3 webhooks add at most 10 each.
+      for i <- 1..165, do: CongestionWindow.record_4xx("hot_#{rem(i, 3)}")
+
+      assert CongestionWindow.count_4xx_in_window() == 30
+
+      send(Prism.CongestionWindow, :probe)
+      :sys.get_state(Prism.CongestionWindow)
+
+      assert CongestionWindow.safety_window() == 2000.0
+    end
+
+    test "the same number of errors across many webhooks still throttles" do
+      for i <- 1..165, do: CongestionWindow.record_4xx("dead_#{i}")
+
+      send(Prism.CongestionWindow, :probe)
+      :sys.get_state(Prism.CongestionWindow)
+
+      assert CongestionWindow.safety_window() == 10.0
+    end
+
+    test "IP-level errors always count in full" do
+      for _ <- 1..25, do: CongestionWindow.record_4xx()
+      for _ <- 1..25, do: CongestionWindow.record_4xx("one_webhook")
+
+      assert CongestionWindow.count_4xx_in_window() == 35
+    end
+
+    test "a cap of 0 counts every error" do
+      previous = Application.fetch_env(:prism, :cwnd_4xx_per_webhook_cap)
+      Application.put_env(:prism, :cwnd_4xx_per_webhook_cap, 0)
+
+      on_exit(fn ->
+        case previous do
+          {:ok, value} -> Application.put_env(:prism, :cwnd_4xx_per_webhook_cap, value)
+          :error -> Application.delete_env(:prism, :cwnd_4xx_per_webhook_cap)
+        end
+      end)
+
+      for _ <- 1..25, do: CongestionWindow.record_4xx("one_webhook")
+
+      assert CongestionWindow.count_4xx_in_window() == 25
+    end
+  end
 end

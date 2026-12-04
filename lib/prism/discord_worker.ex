@@ -10,6 +10,9 @@ defmodule Prism.DiscordWorker do
   alias Prism.Helpers
   alias Prism.DiscordWorker.{HTTP, Retry, Callbacks, DeadMessage}
 
+  # Up to this much is added to each rate-limit wait (ms).
+  @rate_limit_jitter_ms 50
+
   @doc """
   Sends the webhook content to a guild's discord webhook URL with retry logic.
   Returns `{:ok, message_id}` on success or `{:error, reason}` on failure.
@@ -137,12 +140,16 @@ defmodule Prism.DiscordWorker do
             else
               defer_threshold = Prism.Config.rate_limit_defer_threshold_ms()
 
-              {should_defer, should_sleep, rate_limit_delay_ms} =
-                if preflight do
-                  defer_or_sleep(preflight.rate_limit, defer_threshold)
-                else
-                  defer_or_sleep(Prism.RateLimit.check(webhook_id, method_str), defer_threshold)
+              # A preflight without a rate_limit (channels mode) leaves the token to
+              # be taken now, when the send actually goes out.
+              first_check =
+                case preflight do
+                  %{rate_limit: rate_limit} when not is_nil(rate_limit) -> rate_limit
+                  _ -> Prism.RateLimit.check(webhook_id, method_str)
                 end
+
+              {should_defer, rate_limit_delay_ms} =
+                await_bucket(first_check, webhook_id, method_str, defer_threshold)
 
               if should_defer do
                 Logger.debug(
@@ -173,14 +180,6 @@ defmodule Prism.DiscordWorker do
                     {:error, reason}
                 end
               else
-                if should_sleep do
-                  Logger.debug(
-                    "Pre-flight rate limit check triggered for webhook_id=#{webhook_id}. Sleeping for #{rate_limit_delay_ms}ms."
-                  )
-
-                  Process.sleep(rate_limit_delay_ms)
-                end
-
                 case HTTP.build_request(action, base_url, message_id, thread_id) do
                   {:ok, method, url} ->
                     req_start = System.monotonic_time(:millisecond)
@@ -454,8 +453,13 @@ defmodule Prism.DiscordWorker do
         else
           defer_threshold = Prism.Config.rate_limit_defer_threshold_ms()
 
-          {should_defer, should_sleep, rate_limit_delay_ms} =
-            defer_or_sleep(Prism.RateLimit.check(webhook_id, method_str), defer_threshold)
+          {should_defer, rate_limit_delay_ms} =
+            await_bucket(
+              Prism.RateLimit.check(webhook_id, method_str),
+              webhook_id,
+              method_str,
+              defer_threshold
+            )
 
           if should_defer do
             Logger.debug(
@@ -478,14 +482,6 @@ defmodule Prism.DiscordWorker do
               :rate_limited
             )
           else
-            if should_sleep do
-              Logger.debug(
-                "Retry pre-flight rate limit triggered for webhook_id=#{webhook_id}. Sleeping for #{rate_limit_delay_ms}ms."
-              )
-
-              Process.sleep(rate_limit_delay_ms)
-            end
-
             result =
               HTTP.do_http_request(method, method_str, url, headers, body, webhook_id, message_id)
 
@@ -742,15 +738,35 @@ defmodule Prism.DiscordWorker do
       DeadMessage.dead_message_cached?(webhook_id, message_id)
   end
 
-  defp defer_or_sleep(rate_limit_result, defer_threshold) do
-    case rate_limit_result do
-      {:ok, _remaining} ->
-        {false, false, 0}
+  # Waits until the webhook's bucket lets this request go, taking a token on
+  # every check. Returns {false, 0} once it may send, or {true, ttl_ms} when the
+  # next wait would take the total past `budget_ms` and the request should go
+  # back to the retry queue instead.
+  #
+  # Checking again after each sleep is what keeps a queue of requests from all
+  # firing the moment the window resets: only as many as Discord allows get a
+  # token, and the rest wait for the next window. The jitter spreads their
+  # wake-ups so they don't reach Redis at the same instant.
+  defp await_bucket({:ok, _remaining}, _webhook_id, _method_str, _budget_ms), do: {false, 0}
 
-      {:blocked, ttl} ->
-        if ttl > defer_threshold,
-          do: {true, false, ttl},
-          else: {false, true, ttl}
-    end
+  defp await_bucket({:blocked, ttl}, _webhook_id, _method_str, budget_ms)
+       when ttl > budget_ms,
+       do: {true, ttl}
+
+  defp await_bucket({:blocked, ttl}, webhook_id, method_str, budget_ms) do
+    wait_ms = max(ttl, 0) + :rand.uniform(@rate_limit_jitter_ms)
+
+    Logger.debug(
+      "Rate limit for webhook_id=#{webhook_id} #{method_str}: waiting #{wait_ms}ms before checking again."
+    )
+
+    Process.sleep(wait_ms)
+
+    await_bucket(
+      Prism.RateLimit.check(webhook_id, method_str),
+      webhook_id,
+      method_str,
+      budget_ms - wait_ms
+    )
   end
 end

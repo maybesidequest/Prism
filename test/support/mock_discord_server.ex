@@ -226,7 +226,16 @@ defmodule MockDiscordServer.Router do
       body: conn.body_params
     }
 
-    :ets.insert(:mock_discord_requests, {System.monotonic_time(:millisecond), request_info})
+    # Keyed on a strictly increasing integer so two requests in the same
+    # millisecond both stay recorded, in the order they arrived.
+    :ets.insert(
+      :mock_discord_requests,
+      {System.unique_integer([:monotonic]),
+       Map.put(request_info, :received_at_ms, System.monotonic_time(:millisecond))}
+    )
+
+    # A stub may answer slowly, like a Discord request that takes a while.
+    if delay_ms = Map.get(stub, :delay_ms), do: Process.sleep(delay_ms)
 
     conn
     |> then(fn c ->

@@ -25,11 +25,17 @@ defmodule Prism.FanoutBroadway.Preflight do
   Returns a list of `preflight_map` structs, one per target, or
   `{:error, reason}` if either pipeline fails (caller should fall back to
   per-target Redis calls).
-  """
-  @spec run([map()], String.t(), String.t() | nil) :: {:ok, [preflight_map()]} | {:error, term()}
-  def run(targets, action, batch_id)
 
-  def run(targets, action, batch_id) when is_list(targets) and is_binary(batch_id) do
+  With `rate_limits: false` no rate-limit token is taken here and each
+  preflight's `rate_limit` is `nil`; the send takes its own token when it goes
+  out. Channels mode needs this because a send may wait for its channel's
+  earlier messages, and a token taken now would belong to an older window.
+  """
+  @spec run([map()], String.t(), String.t() | nil, keyword()) ::
+          {:ok, [preflight_map()]} | {:error, term()}
+  def run(targets, action, batch_id, opts \\ [])
+
+  def run(targets, action, batch_id, opts) when is_list(targets) and is_binary(batch_id) do
     method_str = Helpers.action_to_method_string(action)
 
     target_infos =
@@ -51,7 +57,8 @@ defmodule Prism.FanoutBroadway.Preflight do
       end)
 
     with {:ok, checkpoint_results} <- pipeline_checkpoints(target_infos),
-         {:ok, rate_limit_results} <- pipeline_rate_limits(target_infos) do
+         {:ok, rate_limit_results} <-
+           maybe_pipeline_rate_limits(target_infos, Keyword.get(opts, :rate_limits, true)) do
       preflights =
         Enum.zip_with(
           [target_infos, checkpoint_results, rate_limit_results],
@@ -71,7 +78,7 @@ defmodule Prism.FanoutBroadway.Preflight do
     end
   end
 
-  def run(_targets, _action, nil), do: {:ok, []}
+  def run(_targets, _action, nil, _opts), do: {:ok, []}
 
   # ── Pipeline helpers ────────────────────────────────────────────────
 
@@ -87,6 +94,11 @@ defmodule Prism.FanoutBroadway.Preflight do
         {:error, reason}
     end
   end
+
+  defp maybe_pipeline_rate_limits(target_infos, true), do: pipeline_rate_limits(target_infos)
+
+  defp maybe_pipeline_rate_limits(target_infos, false),
+    do: {:ok, List.duplicate(:not_taken, length(target_infos))}
 
   defp pipeline_rate_limits(target_infos) do
     acquire_targets =
@@ -114,6 +126,8 @@ defmodule Prism.FanoutBroadway.Preflight do
     do: {:ok, msg_id}
 
   defp parse_checkpoint_result(_), do: :not_found
+
+  defp parse_rate_limit_result(:not_taken), do: nil
 
   defp parse_rate_limit_result([1, remaining, _]) when is_integer(remaining),
     do: {:ok, remaining}

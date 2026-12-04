@@ -76,6 +76,8 @@ defmodule Prism.Application do
 
     # Initialise the lock-free async batch counter before any Broadway starts
     Prism.AsyncBatchCounter.init()
+    Prism.ChannelDelivery.init()
+    Prism.GlobalRate.init()
 
     children =
       if Node.alive?() do
@@ -125,7 +127,17 @@ defmodule Prism.Application do
           {Prism.RateLimit.InvalidRequestTracker, []},
           {Prism.CongestionWindow, []},
           {Prism.DelayedScheduler, []},
-          {Prism.StreamTrimmer, []}
+          {Prism.StreamTrimmer, []},
+          # Channels delivery mode. Children stop in reverse order: the Broadway
+          # pipelines stop first, then jobs already started get time to finish
+          # while their sends (SendSup) and the sequencer are still running.
+          {Prism.ChannelSequencer, []},
+          Supervisor.child_spec({Task.Supervisor, name: Prism.ChannelDelivery.SendSup},
+            id: Prism.ChannelDelivery.SendSup
+          ),
+          Supervisor.child_spec({Task.Supervisor, name: Prism.ChannelDelivery.TaskSup},
+            id: Prism.ChannelDelivery.TaskSup
+          )
           # Spawn N parallel FanoutBroadway producers to parallelize XREADGROUP fetches.
           # Each instance owns its own Redix connection; they share the consumer group
           # so Redis distributes messages across them.

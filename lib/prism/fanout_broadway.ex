@@ -289,27 +289,26 @@ defmodule Prism.FanoutBroadway do
               )
 
               publish_terminal_failure!(payload.action_id, parent_message_id, "EMPTY_PAYLOAD")
+              message
             else
-              if Prism.EventBus.Config.transport_backend() == Prism.EventBus.Transport.Kafka do
-                Prism.FanoutBroadway.Batch.process_batch(
-                  action,
-                  batch_id,
-                  discord_payload,
-                  targets,
-                  polled_at,
-                  enqueued_at,
-                  parent_message_id,
-                  metadata,
-                  hub_id,
-                  shard_index,
-                  payload.shard_count
-                )
-              else
-                max_async = Prism.Config.max_async_batches()
-                current = Prism.AsyncBatchCounter.count()
+              cond do
+                Prism.Config.channels_mode?() ->
+                  Prism.ChannelDelivery.submit(message, %{
+                    action: action,
+                    batch_id: batch_id,
+                    discord_payload: discord_payload,
+                    targets: targets,
+                    polled_at: polled_at,
+                    enqueued_at: enqueued_at,
+                    parent_message_id: parent_message_id,
+                    metadata: metadata,
+                    hub_id: hub_id,
+                    shard_index: shard_index,
+                    shard_count: payload.shard_count
+                  })
 
-                if current < max_async do
-                  Prism.FanoutBroadway.Batch.spawn_async_batch(
+                Prism.EventBus.Config.transport_backend() == Prism.EventBus.Transport.Kafka ->
+                  Prism.FanoutBroadway.Batch.process_batch(
                     action,
                     batch_id,
                     discord_payload,
@@ -322,26 +321,47 @@ defmodule Prism.FanoutBroadway do
                     shard_index,
                     payload.shard_count
                   )
-                else
-                  Logger.warning(
-                    "Async batch cap reached (#{current}/#{max_async}). " <>
-                      "Re-enqueueing batch #{batch_id} to delayed queue (200ms)."
-                  )
 
-                  payload_map = retry_payload(payload_binary, message.metadata)
+                  message
 
-                  case Prism.DelayedQueue.enqueue(payload_map, 200) do
-                    :ok ->
-                      :ok
+                true ->
+                  max_async = Prism.Config.max_async_batches()
+                  current = Prism.AsyncBatchCounter.count()
 
-                    {:error, reason} ->
-                      raise "failed to durably re-enqueue batch: #{inspect(reason)}"
+                  if current < max_async do
+                    Prism.FanoutBroadway.Batch.spawn_async_batch(
+                      action,
+                      batch_id,
+                      discord_payload,
+                      targets,
+                      polled_at,
+                      enqueued_at,
+                      parent_message_id,
+                      metadata,
+                      hub_id,
+                      shard_index,
+                      payload.shard_count
+                    )
+                  else
+                    Logger.warning(
+                      "Async batch cap reached (#{current}/#{max_async}). " <>
+                        "Re-enqueueing batch #{batch_id} to delayed queue (200ms)."
+                    )
+
+                    payload_map = retry_payload(payload_binary, message.metadata)
+
+                    case Prism.DelayedQueue.enqueue(payload_map, 200) do
+                      :ok ->
+                        :ok
+
+                      {:error, reason} ->
+                        raise "failed to durably re-enqueue batch: #{inspect(reason)}"
+                    end
                   end
-                end
+
+                  message
               end
             end
-
-            message
           end
         rescue
           e ->
@@ -359,18 +379,8 @@ defmodule Prism.FanoutBroadway do
         {:failed, {:invalid_contract, reason}} ->
           publish_invalid_job!(message, reason)
 
-        {:failed, _reason} ->
-          attempts = message.metadata |> normalized_headers() |> retry_attempt()
-
-          if attempts >= Prism.EventBus.Config.max_retries() do
-            Logger.error(
-              "Prism job exhausted #{attempts} whole-batch retries; sending it to the DLQ"
-            )
-
-            publish_invalid_job!(message, :retry_exhausted)
-          else
-            publish_retry_job!(message, 1_000, :processing_failed)
-          end
+        {:failed, reason} ->
+          retry_failed_job(message, reason)
 
         _ ->
           :ok
@@ -378,6 +388,22 @@ defmodule Prism.FanoutBroadway do
 
       message
     end)
+  end
+
+  @doc """
+  Sends a job that failed to process back through the whole-job retry topic, or
+  to the DLQ once its retries are used up. Raises if neither handoff succeeds.
+  """
+  def retry_failed_job(message, _reason) do
+    attempts = message.metadata |> normalized_headers() |> retry_attempt()
+
+    if attempts >= Prism.EventBus.Config.max_retries() do
+      Logger.error("Prism job exhausted #{attempts} whole-batch retries; sending it to the DLQ")
+
+      publish_invalid_job!(message, :retry_exhausted)
+    else
+      publish_retry_job!(message, 1_000, :processing_failed)
+    end
   end
 
   @doc false

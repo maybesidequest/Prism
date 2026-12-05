@@ -18,6 +18,9 @@ defmodule Prism.RateLimit.BucketTest do
     # Clean up rate-limit bucket keys from prior runs.
     Prism.TestRedis.delete_matching(redix, "prism:rl:*")
 
+    # Some tests set a global rate limit; it must not hold up the next file.
+    on_exit(fn -> Prism.Helpers.redix_command(["DEL", Bucket.global_key()]) end)
+
     %{redix: redix}
   end
 
@@ -106,8 +109,8 @@ defmodule Prism.RateLimit.BucketTest do
 
       assert {:ok, -1} = Bucket.acquire(webhook, "post")
 
-      # Key should be deleted after expired-state acquire.
-      refute Redix.command!(redix, ["EXISTS", key]) == 1
+      # The old window is gone; only the probe marker is left.
+      assert Redix.command!(redix, ["HGETALL", key]) == ["probe", "1"]
     end
 
     test "treats nil remaining as exhausted (defensive)", %{redix: redix} do
@@ -163,7 +166,106 @@ defmodule Prism.RateLimit.BucketTest do
     end
   end
 
+  describe "probe after an unknown or reset window" do
+    test "lets one request through and holds the rest back briefly", %{redix: redix} do
+      webhook = "probe_first"
+      key = Bucket.bucket_key(webhook, "post")
+
+      assert {:ok, -1} = Bucket.acquire(webhook, "post")
+      assert {:blocked, ttl} = Bucket.acquire(webhook, "post")
+      assert ttl in 1..100
+
+      # The marker expires on its own if the response never comes.
+      pttl = Redix.command!(redix, ["PTTL", key])
+      assert pttl in 1..Prism.Config.rate_limit_probe_ms()
+    end
+
+    test "of many concurrent callers on an expired window, exactly one goes", %{redix: redix} do
+      webhook = "probe_expired_conc"
+      key = Bucket.bucket_key(webhook, "post")
+      now_ms = System.monotonic_time(:millisecond)
+
+      Redix.command!(redix, [
+        "HSET",
+        key,
+        "limit",
+        "5",
+        "remaining",
+        "0",
+        "reset_at",
+        to_string(now_ms - 1)
+      ])
+
+      results =
+        1..20
+        |> Task.async_stream(fn _ -> Bucket.acquire(webhook, "post") end, max_concurrency: 20)
+        |> Enum.map(fn {:ok, result} -> result end)
+
+      assert Enum.count(results, &match?({:ok, _}, &1)) == 1
+      assert Enum.all?(for({:blocked, ttl} <- results, do: ttl), &(&1 in 1..100))
+    end
+
+    test "the response ends the probe and opens the bucket" do
+      webhook = "probe_cleared"
+
+      assert {:ok, -1} = Bucket.acquire(webhook, "post")
+      assert {:blocked, _} = Bucket.acquire(webhook, "post")
+
+      Bucket.update(webhook, "post", 5, 4, System.monotonic_time(:millisecond) + 2000)
+
+      assert {:ok, 3} = Bucket.acquire(webhook, "post")
+    end
+
+    test "a response without rate-limit headers ends the probe" do
+      webhook = "probe_no_headers"
+
+      assert {:ok, -1} = Bucket.acquire(webhook, "post")
+      assert {:blocked, _} = Bucket.acquire(webhook, "post")
+
+      Bucket.clear_probe(webhook, "post")
+
+      assert {:ok, -1} = Bucket.acquire(webhook, "post")
+    end
+
+    test "batch preflight commands gate the same way", %{redix: redix} do
+      webhook = "probe_pipeline"
+
+      results =
+        Redix.pipeline!(
+          redix,
+          Bucket.acquire_pipeline_commands([{webhook, "post"}, {webhook, "post"}])
+        )
+
+      assert [[1, -1, 0], [0, 0, ttl]] = results
+      assert ttl in 1..100
+    end
+  end
+
   describe "update/5" do
+    test "a late response can't raise remaining in a live window" do
+      webhook = "upd_out_of_order"
+      reset_at = System.monotonic_time(:millisecond) + 2000
+
+      # Responses to the 4th and then the 1st of five requests in one window.
+      Bucket.update(webhook, "post", 5, 0, reset_at)
+      Bucket.update(webhook, "post", 5, 3, reset_at - 50)
+
+      assert {:blocked, ttl} = Bucket.acquire(webhook, "post")
+      assert ttl > 1900
+    end
+
+    test "a new window replaces an expired one", %{redix: redix} do
+      webhook = "upd_new_window"
+      key = Bucket.bucket_key(webhook, "post")
+      now_ms = System.monotonic_time(:millisecond)
+
+      Bucket.update(webhook, "post", 5, 0, now_ms - 10)
+      Bucket.update(webhook, "post", 5, 4, now_ms + 2000)
+
+      assert Redix.command!(redix, ["HGET", key, "remaining"]) == "4"
+      assert Redix.command!(redix, ["HGET", key, "reset_at"]) == to_string(now_ms + 2000)
+    end
+
     test "sets all hash fields", %{redix: redix} do
       webhook = "upd_fields"
       key = Bucket.bucket_key(webhook, "post")

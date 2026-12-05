@@ -61,6 +61,8 @@ defmodule Prism.ShardCallbackTest do
     # these jobs instead of sending them.
     Application.put_env(:prism, :backpressure_enabled, false)
     MockDiscordServer.reset()
+    # A global rate limit left by another test file would hold every send.
+    Prism.Helpers.redix_command(["DEL", Bucket.global_key()])
 
     on_exit(fn ->
       Enum.each(previous, fn
@@ -104,6 +106,22 @@ defmodule Prism.ShardCallbackTest do
 
     assert channel_id == "channel-" <> blocked
     assert guild_id == "guild-" <> blocked
+  end
+
+  # The preflight sees only a short global wait, so the send waits for it, then
+  # finds its own webhook blocked for a minute and is postponed at send time.
+  test "a target postponed after waiting for its turn is listed as pending" do
+    [ready, blocked] = webhooks(2)
+    block(blocked)
+    reset_at = System.monotonic_time(:millisecond) + 300
+    :ok = Bucket.update_global(50, 0, reset_at)
+    on_exit(fn -> Prism.Helpers.redix_command(["DEL", Bucket.global_key()]) end)
+
+    callback = deliver(job([ready, blocked], shard_index: 0, shard_count: 2))
+
+    assert reported(callback, "message_ids") == [ready]
+    assert reported(callback, "failures") == []
+    assert reported(callback, "pending") == [blocked]
   end
 
   test "a shard whose targets are all postponed still reports" do

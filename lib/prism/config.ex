@@ -135,6 +135,13 @@ defmodule Prism.Config do
   def rate_limit_defer_threshold_ms,
     do: Application.get_env(:prism, :rate_limit_defer_threshold_ms, 10_000)
 
+  @doc """
+  How long the one request let through after a rate-limit window resets holds
+  the others back if its response never arrives (ms). 0 turns the hold off.
+  """
+  def rate_limit_probe_ms,
+    do: Application.get_env(:prism, :rate_limit_probe_ms, 1_000)
+
   @doc "Checkpoint TTL in seconds"
   def checkpoint_ttl_seconds,
     do: Application.get_env(:prism, :checkpoint_ttl_seconds, 86_400)
@@ -205,6 +212,9 @@ defmodule Prism.Config do
   @doc "Queue time warning threshold (ms)"
   def queue_time_warn_ms, do: Application.get_env(:prism, :queue_time_warn_ms, 2000)
 
+  @doc "Origin-to-last-send time above which a job is logged as a slow delivery (ms)"
+  def slow_delivery_warn_ms, do: Application.get_env(:prism, :slow_delivery_warn_ms, 3000)
+
   @doc "Task async timeout (ms)"
   def task_timeout_ms, do: Application.get_env(:prism, :task_timeout_ms, 60_000)
 
@@ -213,6 +223,51 @@ defmodule Prism.Config do
 
   @doc "Batch max concurrency"
   def batch_max_concurrency, do: Application.get_env(:prism, :batch_max_concurrency, 80)
+
+  # ── Delivery mode ──────────────────────────────────────────────────────
+
+  @doc """
+  How approved jobs are delivered.
+
+    * `:batch` (default): a partition delivers one job at a time, and the next
+      job waits until every target of the one before it is finished.
+    * `:channels`: a partition keeps reading while earlier jobs are still
+      sending. Sends are ordered per receiving channel instead
+      (`Prism.ChannelSequencer`), and a job's Kafka offset is committed only once
+      every target in it is finished.
+  """
+  def delivery_mode do
+    case Application.get_env(:prism, :delivery_mode, "batch") do
+      mode when mode in [:channels, "channels"] -> :channels
+      _ -> :batch
+    end
+  end
+
+  @doc "True when jobs are delivered in `:channels` mode"
+  def channels_mode?, do: delivery_mode() == :channels
+
+  @doc "How long a channel's front message may hold the channel before the rest go ahead (ms)"
+  def channel_hold_limit_ms, do: Application.get_env(:prism, :channel_hold_limit_ms, 30_000)
+
+  @doc "Most unfinished jobs one partition may have in `:channels` mode before it stops reading"
+  def channel_max_inflight_jobs_per_partition,
+    do: Application.get_env(:prism, :channel_max_inflight_jobs_per_partition, 100)
+
+  @doc "Most unfinished jobs across all partitions in `:channels` mode"
+  def channel_max_inflight_jobs,
+    do: Application.get_env(:prism, :channel_max_inflight_jobs, 1_000)
+
+  @doc """
+  Cap on Discord requests per second from this node, 0 for none. Unset (or
+  negative) means 150 in `:channels` mode, where many more requests can be in
+  flight than before, and no cap in `:batch` mode.
+  """
+  def global_max_rps do
+    case Application.get_env(:prism, :global_max_rps, -1) do
+      rps when is_integer(rps) and rps >= 0 -> rps
+      _ -> if channels_mode?(), do: 150, else: 0
+    end
+  end
 
   @doc "Enable/disable preflight Redis batching (pipelines checkpoint + rate-limit reads before fan-out)"
   def preflight_batching_enabled?,
@@ -288,6 +343,13 @@ defmodule Prism.Config do
   # -- 4xx Safety Budget --
   @doc "Max 4xx responses before full throttle (Cloudflare 404 restriction ~200)"
   def cwnd_4xx_budget, do: Application.get_env(:prism, :cwnd_4xx_budget, 200)
+
+  @doc """
+  Most 4xx errors one webhook can add to the safety budget's count within the
+  window. 0 counts every error.
+  """
+  def cwnd_4xx_per_webhook_cap,
+    do: Application.get_env(:prism, :cwnd_4xx_per_webhook_cap, 10)
 
   @doc "4xx sliding window duration (ms)"
   def cwnd_4xx_window_ms, do: Application.get_env(:prism, :cwnd_4xx_window_ms, 60_000)

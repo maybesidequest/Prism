@@ -8,7 +8,11 @@ defmodule Prism.CongestionWindow do
 
   Controller 2: 4xx safety budget. Primary protection against Cloudflare IP bans,
   particularly the ~200 404s/minute restriction for dead webhooks. Progressively
-  throttles as 4xx errors accumulate.
+  throttles as 4xx errors accumulate. Each webhook adds at most
+  `Prism.Config.cwnd_4xx_per_webhook_cap/0` errors to the count: slowing every
+  send does nothing for one webhook's errors (its own bucket paces those), so
+  the brake only acts when errors come from many webhooks at once. Global and
+  Cloudflare 429s are about the IP, not a webhook, and always count in full.
 
   effective_cwnd = min(cubic_cwnd, safety_cwnd)
   """
@@ -88,11 +92,15 @@ defmodule Prism.CongestionWindow do
     GenServer.cast(__MODULE__, {:record_success, rtt_ms})
   end
 
-  @doc "Records a 4xx error for the safety budget"
-  def record_4xx do
+  @doc """
+  Records a 4xx error for the safety budget. Pass the webhook it came from so
+  that webhook's share of the count can be capped; leave it out for errors
+  about the whole IP (global and Cloudflare 429s).
+  """
+  def record_4xx(webhook_id \\ nil) do
     now = System.monotonic_time(:millisecond)
     unique = System.unique_integer()
-    :ets.insert(@table_name, {{now, unique}, true})
+    :ets.insert(@table_name, {{now, unique}, webhook_id})
     :ok
   end
 
@@ -327,9 +335,19 @@ defmodule Prism.CongestionWindow do
     Process.send_after(self(), :prune_4xx, Prism.Config.cwnd_4xx_prune_interval_ms())
   end
 
-  defp count_4xx_in_window do
+  @doc false
+  def count_4xx_in_window do
     cutoff = System.monotonic_time(:millisecond) - Prism.Config.cwnd_4xx_window_ms()
-    :ets.select_count(@table_name, [{{{:"$1", :_}, :_}, [{:>=, :"$1", cutoff}], [true]}])
+    cap = Prism.Config.cwnd_4xx_per_webhook_cap()
+
+    @table_name
+    |> :ets.select([{{{:"$1", :_}, :"$2"}, [{:>=, :"$1", cutoff}], [:"$2"]}])
+    |> Enum.frequencies()
+    |> Enum.reduce(0, fn
+      {nil, n}, acc -> acc + n
+      {_webhook_id, n}, acc when cap > 0 -> acc + min(n, cap)
+      {_webhook_id, n}, acc -> acc + n
+    end)
   end
 
   defp compute_safety_cwnd(count_4xx) do

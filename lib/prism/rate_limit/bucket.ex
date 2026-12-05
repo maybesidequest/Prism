@@ -36,19 +36,30 @@ defmodule Prism.RateLimit.Bucket do
   end
 
   -- Check webhook-specific rate limit
-  local data = redis.call("HMGET", KEYS[1], "limit", "remaining", "reset_at")
+  local data = redis.call("HMGET", KEYS[1], "limit", "remaining", "reset_at", "probe")
   local limit = tonumber(data[1])
   local remaining = tonumber(data[2])
   local reset_at = tonumber(data[3])
 
-  -- No state yet: allow. The response will populate the bucket.
-  if not limit then
-    return {1, -1, 0}
+  -- Window expired: forget it. Nobody knows the new window until Discord says.
+  if limit and reset_at and reset_at <= now then
+    redis.call("DEL", KEYS[1])
+    limit = nil
+  elseif not limit and data[4] then
+    -- Another request is finding out the limit. Wait a moment and ask again.
+    local pttl = redis.call("PTTL", KEYS[1])
+    if pttl < 0 then
+      redis.call("PEXPIRE", KEYS[1], ARGV[2])
+      pttl = tonumber(ARGV[2])
+    end
+    return {0, 0, math.min(pttl, tonumber(ARGV[3]))}
   end
 
-  -- Window expired: clear stale state, allow. Fresh state arrives with the response.
-  if reset_at and reset_at <= now then
-    redis.call("DEL", KEYS[1])
+  -- No state: let one request through to learn the limit. The probe field
+  -- holds everyone else back until its response arrives or ARGV[2] ms pass.
+  if not limit then
+    redis.call("HSET", KEYS[1], "probe", 1)
+    redis.call("PEXPIRE", KEYS[1], ARGV[2])
     return {1, -1, 0}
   end
 
@@ -62,15 +73,35 @@ defmodule Prism.RateLimit.Bucket do
   return {0, 0, reset_at - now}
   """
 
+  # Responses to requests sent in the same window can arrive in any order, and
+  # an early one reports more remaining than is left. While the stored window
+  # is live, keep the lower count and the later reset so a late response can't
+  # reopen the bucket.
   @update_script """
+  local now = tonumber(ARGV[6])
+  local remaining = tonumber(ARGV[2])
+  local reset_at = tonumber(ARGV[3])
+  local stored = redis.call("HMGET", KEYS[1], "remaining", "reset_at")
+  local stored_remaining = tonumber(stored[1])
+  local stored_reset_at = tonumber(stored[2])
+
+  if stored_remaining and stored_reset_at and stored_reset_at > now then
+    remaining = math.min(remaining, stored_remaining)
+    reset_at = math.max(reset_at, stored_reset_at)
+  end
+
   redis.call("HSET", KEYS[1],
     "limit", ARGV[1],
-    "remaining", ARGV[2],
-    "reset_at", ARGV[3],
+    "remaining", remaining,
+    "reset_at", reset_at,
     "bucket", ARGV[4])
+  redis.call("HDEL", KEYS[1], "probe")
   redis.call("EXPIRE", KEYS[1], ARGV[5])
   return "OK"
   """
+
+  # How long a request that finds a probe in flight waits before asking again.
+  @probe_wait_ms 100
 
   @doc """
   Atomically check and decrement the rate-limit bucket for a webhook+method.
@@ -79,6 +110,11 @@ defmodule Prism.RateLimit.Bucket do
   count after decrement, or -1 if bucket state is unknown), or
   `{:blocked, ttl_ms}` when the bucket is exhausted and the window hasn't
   expired yet.
+
+  When the state is unknown (first request, or the window has reset) only one
+  request is let through. Everyone else gets a short `{:blocked, ttl_ms}` until
+  that request's response says how many are left, or until
+  `Prism.Config.rate_limit_probe_ms/0` passes without one.
   """
   @spec acquire(webhook_id :: String.t(), method :: String.t()) ::
           {:ok, remaining :: integer()} | {:blocked, ttl_ms :: integer()}
@@ -87,7 +123,7 @@ defmodule Prism.RateLimit.Bucket do
     g_key = global_key()
     now_ms = System.monotonic_time(:millisecond)
 
-    case Helpers.redix_command(["EVAL", @acquire_script, "2", key, g_key, to_string(now_ms)]) do
+    case Helpers.redix_command(acquire_command(key, g_key, now_ms)) do
       {:ok, [1, remaining, _]} ->
         {:ok, remaining}
 
@@ -129,7 +165,8 @@ defmodule Prism.RateLimit.Bucket do
       to_string(remaining),
       to_string(reset_at_ms),
       bucket,
-      to_string(ttl)
+      to_string(ttl),
+      to_string(System.monotonic_time(:millisecond))
     ])
     |> case do
       {:ok, _} ->
@@ -137,6 +174,24 @@ defmodule Prism.RateLimit.Bucket do
 
       {:error, reason} ->
         Logger.error("Bucket.update failed for #{key}: #{inspect(reason)}")
+        :ok
+    end
+  end
+
+  @doc """
+  Lets the next request probe this webhook again. For a successful response
+  that carried no rate-limit headers, so there is no limit to learn from it.
+  """
+  @spec clear_probe(webhook_id :: String.t(), method :: String.t()) :: :ok
+  def clear_probe(webhook_id, method) do
+    key = bucket_key(webhook_id, method)
+
+    case Helpers.redix_command(["HDEL", key, "probe"]) do
+      {:ok, _} ->
+        :ok
+
+      {:error, reason} ->
+        Logger.error("Bucket.clear_probe failed for #{key}: #{inspect(reason)}")
         :ok
     end
   end
@@ -160,7 +215,8 @@ defmodule Prism.RateLimit.Bucket do
       to_string(remaining),
       to_string(reset_at_ms),
       bucket,
-      to_string(ttl)
+      to_string(ttl),
+      to_string(System.monotonic_time(:millisecond))
     ])
     |> case do
       {:ok, _} ->
@@ -185,12 +241,23 @@ defmodule Prism.RateLimit.Bucket do
   def acquire_pipeline_commands(targets) when is_list(targets) do
     g_key = global_key()
     now_ms = System.monotonic_time(:millisecond)
-    script = @acquire_script
 
     Enum.map(targets, fn {webhook_id, method_str} ->
-      key = bucket_key(webhook_id, method_str)
-      ["EVAL", script, "2", key, g_key, to_string(now_ms)]
+      acquire_command(bucket_key(webhook_id, method_str), g_key, now_ms)
     end)
+  end
+
+  defp acquire_command(key, g_key, now_ms) do
+    [
+      "EVAL",
+      @acquire_script,
+      "2",
+      key,
+      g_key,
+      to_string(now_ms),
+      to_string(Prism.Config.rate_limit_probe_ms()),
+      to_string(@probe_wait_ms)
+    ]
   end
 
   defp key_prefix do

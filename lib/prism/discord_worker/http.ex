@@ -83,6 +83,10 @@ defmodule Prism.DiscordWorker.HTTP do
   end
 
   defp do_http_request_internal(method, method_str, url, headers, body, webhook_id, message_id) do
+    # Take the rate slot before a congestion-window token, so a request waiting
+    # for its slot does not hold a token other requests could use.
+    :ok = Prism.GlobalRate.acquire()
+
     with :ok <- maybe_acquire_cwnd() do
       try do
         req_start = System.monotonic_time(:millisecond)
@@ -189,7 +193,7 @@ defmodule Prism.DiscordWorker.HTTP do
         {:ok, %{status: status, body: resp_body, headers: resp_headers}}
         when status in [401, 403] ->
           if Prism.Config.congestion_control_enabled?(),
-            do: Prism.CongestionWindow.record_4xx()
+            do: Prism.CongestionWindow.record_4xx(webhook_id)
 
           is_cf = Prism.RateLimit.Headers.cloudflare_response?(resp_headers, resp_body)
 
@@ -202,7 +206,7 @@ defmodule Prism.DiscordWorker.HTTP do
 
         {:ok, %{status: 400, body: resp_body}} ->
           if Prism.Config.congestion_control_enabled?(),
-            do: Prism.CongestionWindow.record_4xx()
+            do: Prism.CongestionWindow.record_4xx(webhook_id)
 
           Logger.error(
             "Bad request webhook_id=#{webhook_id} body=#{resp_body} – sending to DLQ and dropping permanently."
@@ -233,7 +237,7 @@ defmodule Prism.DiscordWorker.HTTP do
           case Jason.decode(resp_body) do
             {:ok, %{"code" => 10008}} ->
               if Prism.Config.congestion_control_enabled?(),
-                do: Prism.CongestionWindow.record_4xx()
+                do: Prism.CongestionWindow.record_4xx(webhook_id)
 
               if method == :delete do
                 Logger.debug(
@@ -259,7 +263,7 @@ defmodule Prism.DiscordWorker.HTTP do
 
             {:ok, %{"code" => code}} when code in [10003, 10015] ->
               if Prism.Config.congestion_control_enabled?(),
-                do: Prism.CongestionWindow.record_4xx()
+                do: Prism.CongestionWindow.record_4xx(webhook_id)
 
               Logger.warning(
                 "Dropping webhook_id=#{webhook_id} status=404 body=#{resp_body} (invalid webhook)"
@@ -270,7 +274,7 @@ defmodule Prism.DiscordWorker.HTTP do
 
             _ ->
               if Prism.Config.congestion_control_enabled?(),
-                do: Prism.CongestionWindow.record_4xx()
+                do: Prism.CongestionWindow.record_4xx(webhook_id)
 
               Logger.warning(
                 "Treating 404 as transient webhook_id=#{webhook_id} body=#{resp_body}"
@@ -297,7 +301,7 @@ defmodule Prism.DiscordWorker.HTTP do
           # Discord did not accept the request, so it must not be reported as
           # delivered. None of these statuses is one a retry would fix.
           if status in 400..499 and Prism.Config.congestion_control_enabled?(),
-            do: Prism.CongestionWindow.record_4xx()
+            do: Prism.CongestionWindow.record_4xx(webhook_id)
 
           {:error, :permanent}
       end

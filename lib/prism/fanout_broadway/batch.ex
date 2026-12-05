@@ -23,7 +23,8 @@ defmodule Prism.FanoutBroadway.Batch do
           map(),
           String.t() | nil,
           integer(),
-          integer() | nil
+          integer() | nil,
+          keyword()
         ) :: :ok
   def process_batch(
         action,
@@ -36,8 +37,13 @@ defmodule Prism.FanoutBroadway.Batch do
         _payload_metadata,
         root_hub_id,
         shard_index,
-        shard_count \\ nil
+        shard_count \\ nil,
+        opts \\ []
       ) do
+    # Channels mode: `sequencer` maps each target to its {channel_id, ticket} in
+    # Prism.ChannelSequencer, and each send waits for its channel's turn.
+    sequencer = Keyword.get(opts, :sequencer)
+    skip_checkpoint_write = not Keyword.get(opts, :checkpoint_each, false)
     include_parent_message_id = Prism.Config.callback_include_parent_message_id?()
 
     queue_time = polled_at - enqueued_at
@@ -54,13 +60,19 @@ defmodule Prism.FanoutBroadway.Batch do
       )
     end
 
+    # Sends report how long they waited for their channel's earlier messages
+    # to this process, tagged with this ref; see max_channel_wait/1.
+    wait_ref = make_ref()
+    job_pid = self()
     preflight_enabled = Prism.Config.preflight_batching_enabled?()
     defer_threshold = Prism.Config.rate_limit_defer_threshold_ms()
     batch_max_concurrency = Prism.Config.batch_max_concurrency()
 
     {targets_to_process, preflight_done_targets, deferred_outcomes} =
       if preflight_enabled do
-        case Prism.FanoutBroadway.Preflight.run(targets, action, batch_id) do
+        case Prism.FanoutBroadway.Preflight.run(targets, action, batch_id,
+               rate_limits: is_nil(sequencer)
+             ) do
           {:ok, preflights} ->
             {ready, deferred, done} =
               Enum.reduce(preflights, {[], [], []}, fn pf, {r_acc, d_acc, dn_acc} ->
@@ -135,10 +147,22 @@ defmodule Prism.FanoutBroadway.Batch do
                 end
               end)
 
+            # Targets that will not be sent now give up their place in the
+            # channel straight away, so later messages are not held behind them.
+            release_turns(sequencer, Enum.map(deferred, & &1.target))
+            release_turns(sequencer, Enum.map(done, &elem(&1, tuple_size(&1) - 1).target))
+
             {ready, done, deferred_outcomes}
 
           {:error, _reason} ->
-            {targets, [], []}
+            # Each send then checks its own checkpoint and rate limit. Keep the
+            # preflight shape, which the sends and the aggregation below expect.
+            fallback =
+              Enum.map(targets, fn target ->
+                %{target: target, webhook_id: Map.get(target, "webhook_id"), preflight: nil}
+              end)
+
+            {fallback, [], []}
         end
       else
         {targets, [], []}
@@ -170,18 +194,20 @@ defmodule Prism.FanoutBroadway.Batch do
             OpenTelemetry.Ctx.attach(ctx)
 
             result =
-              Prism.DiscordWorker.process_target(
-                action,
-                single_pf.target,
-                discord_payload,
-                batch_id,
-                polled_at,
-                enqueued_at,
-                parent_message_id,
-                preflight: single_pf.preflight,
-                skip_checkpoint_write: true,
-                pre_encoded_body: pre_encoded_body
-              )
+              with_turn({sequencer, job_pid, wait_ref}, single_pf.target, fn ->
+                Prism.DiscordWorker.process_target(
+                  action,
+                  single_pf.target,
+                  discord_payload,
+                  batch_id,
+                  polled_at,
+                  enqueued_at,
+                  parent_message_id,
+                  preflight: single_pf.preflight,
+                  skip_checkpoint_write: skip_checkpoint_write,
+                  pre_encoded_body: pre_encoded_body
+                )
+              end)
 
             [{:ok, result}]
 
@@ -189,53 +215,59 @@ defmodule Prism.FanoutBroadway.Batch do
             OpenTelemetry.Ctx.attach(ctx)
 
             result =
-              Prism.DiscordWorker.process_target(
-                action,
-                single_target,
-                discord_payload,
-                batch_id,
-                polled_at,
-                enqueued_at,
-                parent_message_id,
-                pre_encoded_body: pre_encoded_body
-              )
+              with_turn({sequencer, job_pid, wait_ref}, single_target, fn ->
+                Prism.DiscordWorker.process_target(
+                  action,
+                  single_target,
+                  discord_payload,
+                  batch_id,
+                  polled_at,
+                  enqueued_at,
+                  parent_message_id,
+                  pre_encoded_body: pre_encoded_body
+                )
+              end)
 
             [{:ok, result}]
 
           multiple_targets ->
-            Task.async_stream(
+            stream_targets(
+              sequencer,
               multiple_targets,
               fn item ->
                 OpenTelemetry.Ctx.attach(ctx)
 
                 if preflight_enabled do
-                  Prism.DiscordWorker.process_target(
-                    action,
-                    item.target,
-                    discord_payload,
-                    batch_id,
-                    polled_at,
-                    enqueued_at,
-                    parent_message_id,
-                    preflight: item.preflight,
-                    skip_checkpoint_write: true,
-                    pre_encoded_body: pre_encoded_body
-                  )
+                  with_turn({sequencer, job_pid, wait_ref}, item.target, fn ->
+                    Prism.DiscordWorker.process_target(
+                      action,
+                      item.target,
+                      discord_payload,
+                      batch_id,
+                      polled_at,
+                      enqueued_at,
+                      parent_message_id,
+                      preflight: item.preflight,
+                      skip_checkpoint_write: skip_checkpoint_write,
+                      pre_encoded_body: pre_encoded_body
+                    )
+                  end)
                 else
-                  Prism.DiscordWorker.process_target(
-                    action,
-                    item,
-                    discord_payload,
-                    batch_id,
-                    polled_at,
-                    enqueued_at,
-                    parent_message_id,
-                    pre_encoded_body: pre_encoded_body
-                  )
+                  with_turn({sequencer, job_pid, wait_ref}, item, fn ->
+                    Prism.DiscordWorker.process_target(
+                      action,
+                      item,
+                      discord_payload,
+                      batch_id,
+                      polled_at,
+                      enqueued_at,
+                      parent_message_id,
+                      pre_encoded_body: pre_encoded_body
+                    )
+                  end)
                 end
               end,
-              max_concurrency: batch_max_concurrency,
-              timeout: Prism.Config.task_timeout_ms()
+              batch_max_concurrency
             )
             |> Enum.to_list()
         end
@@ -298,10 +330,10 @@ defmodule Prism.FanoutBroadway.Batch do
           {targets_to_process, results}
         end
 
-      {successes, failures} =
+      {successes, failures, sent_later} =
         aggregation_targets
         |> Enum.zip(aggregation_results)
-        |> Enum.reduce({[], []}, fn {target, result_tuple}, {succ_acc, fail_acc} ->
+        |> Enum.reduce({[], [], []}, fn {target, result_tuple}, {succ_acc, fail_acc, later_acc} ->
           worker_result =
             case result_tuple do
               {:ok, res} -> res
@@ -315,21 +347,33 @@ defmodule Prism.FanoutBroadway.Batch do
               succ_info =
                 if msg_id, do: Map.put(base_info, "message_id", msg_id), else: base_info
 
-              {[succ_info | succ_acc], fail_acc}
+              {[succ_info | succ_acc], fail_acc, later_acc}
+
+            # A target can also be postponed at send time: channels mode takes
+            # the rate-limit token then, and in either mode a send that waited
+            # for its bucket checks again and may find a long wait. Its retry is
+            # scheduled and reports on its own, as for one postponed before
+            # fan-out. Only jobs with shard_count can report pending; older ones
+            # keep reporting it as a transient failure.
+            {:error, {:rate_limited, _delay_ms}} when is_integer(shard_count) ->
+              entry = target |> target_info() |> Map.put("reason", "rate_limited")
+              {succ_acc, fail_acc, [entry | later_acc]}
 
             {:error, reason} ->
-              {succ_acc, [failure_info(target, reason) | fail_acc]}
+              {succ_acc, [failure_info(target, reason) | fail_acc], later_acc}
           end
         end)
 
       # Targets postponed before fan-out are not in the results above. One that
       # could not be scheduled has failed; the rest report later.
-      pending = for {:pending, entry} <- deferred_outcomes, do: entry
+      pending = for({:pending, entry} <- deferred_outcomes, do: entry) ++ Enum.reverse(sent_later)
       failures = Enum.reduce(deferred_outcomes, failures, &add_deferred_failure/2)
 
       ok_count = length(successes)
       fail_count = length(failures)
-      batch_time = :os.system_time(:millisecond) - polled_at
+      finished_at = :os.system_time(:millisecond)
+      batch_time = finished_at - polled_at
+      log_slow_delivery(batch_id, length(targets), finished_at, polled_at, enqueued_at, wait_ref)
       parent_log = if parent_message_id, do: " (Parent Msg: #{parent_message_id})", else: ""
 
       Logger.debug(
@@ -548,6 +592,92 @@ defmodule Prism.FanoutBroadway.Batch do
       "shard_index" => shard_index,
       "shard_count" => shard_count
     }
+  end
+
+  # In channels mode every target runs at once: most of them only wait for their
+  # channel's turn, and Prism.CongestionWindow and Prism.GlobalRate bound the
+  # requests actually in flight. Waiting counts toward the timeout, so it gets
+  # the hold limit on top, and a target that still overruns is reported as
+  # failed instead of failing the whole job.
+  # In batch mode a crash in one send fails the whole job, which goes back
+  # through the whole-job retry. In channels mode the job is acknowledged on its
+  # own after the stream, so a send that crashes or overruns is reported as
+  # failed (task_crashed) instead, and the job still finishes. Every target runs
+  # at once there: most only wait for their channel's turn, while
+  # Prism.CongestionWindow and Prism.GlobalRate bound the requests in flight.
+  # Waiting counts toward the timeout, so it gets the hold limit on top.
+  defp stream_targets(nil, targets, fun, batch_max_concurrency) do
+    Task.async_stream(targets, fun,
+      max_concurrency: batch_max_concurrency,
+      timeout: Prism.Config.task_timeout_ms()
+    )
+  end
+
+  defp stream_targets(_sequencer, targets, fun, _batch_max_concurrency) do
+    Task.Supervisor.async_stream_nolink(Prism.ChannelDelivery.SendSup, targets, fun,
+      max_concurrency: max(length(targets), 1),
+      timeout: Prism.Config.task_timeout_ms() + Prism.Config.channel_hold_limit_ms(),
+      on_timeout: :kill_task
+    )
+  end
+
+  defp with_turn({nil, _job_pid, _wait_ref}, _target, send_fun), do: send_fun.()
+
+  defp with_turn({sequencer, job_pid, wait_ref}, target, send_fun) do
+    case Map.get(sequencer, target) do
+      {channel_id, ticket} when not is_nil(ticket) ->
+        waited_from = System.monotonic_time(:millisecond)
+        :ok = Prism.ChannelSequencer.await_turn(channel_id, ticket)
+
+        send(
+          job_pid,
+          {:channel_wait, wait_ref, System.monotonic_time(:millisecond) - waited_from}
+        )
+
+        try do
+          send_fun.()
+        after
+          Prism.ChannelSequencer.release(channel_id, ticket)
+        end
+
+      _ ->
+        send_fun.()
+    end
+  end
+
+  # One line per slow job, in both delivery modes, so they can be compared:
+  # origin to the end of its last send, split into the wait before Prism took
+  # the job and, in channels mode, the longest wait for a channel's turn.
+  defp log_slow_delivery(batch_id, target_count, finished_at, polled_at, enqueued_at, wait_ref) do
+    channel_wait_ms = max_channel_wait(wait_ref)
+    total_ms = finished_at - enqueued_at
+
+    if total_ms > Prism.Config.slow_delivery_warn_ms() do
+      Logger.warning(
+        "Slow delivery for batch #{batch_id}: #{total_ms}ms from origin to last send " <>
+          "(queue #{polled_at - enqueued_at}ms, longest channel wait #{channel_wait_ms}ms, " <>
+          "targets #{target_count}, mode #{Prism.Config.delivery_mode()})"
+      )
+    end
+  end
+
+  defp max_channel_wait(wait_ref, acc \\ 0) do
+    receive do
+      {:channel_wait, ^wait_ref, ms} -> max_channel_wait(wait_ref, max(acc, ms))
+    after
+      0 -> acc
+    end
+  end
+
+  defp release_turns(nil, _targets), do: :ok
+
+  defp release_turns(sequencer, targets) do
+    Enum.each(targets, fn target ->
+      case Map.get(sequencer, target) do
+        {channel_id, ticket} -> Prism.ChannelSequencer.release(channel_id, ticket)
+        _ -> :ok
+      end
+    end)
   end
 
   defp target_info(target) do

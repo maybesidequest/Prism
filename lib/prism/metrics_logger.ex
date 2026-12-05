@@ -83,8 +83,18 @@ defmodule Prism.MetricsLogger do
         ""
       end
 
+    rate_info =
+      case Prism.Config.global_max_rps() do
+        0 ->
+          ""
+
+        rps ->
+          {waits, max_wait_ms} = Prism.GlobalRate.take_wait_stats()
+          " | Rate cap: #{rps}/s (waited: #{waits}, longest #{max_wait_ms}ms)"
+      end
+
     Logger.info(
-      "[Metrics] Active Batches: #{batch_count} | Erlang Procs: #{process_count} | Run Queue: #{run_queue} | Ports/Sockets: #{port_count} | Jobs Stream: #{jobs_len_str} | DLQ: #{dlq_len} | BadReq DLQ: #{bad_req_dlq_len} | Throughput: #{avg_targets_per_sec} msg/s (#{avg_batches_per_sec} batch/s)#{cwnd_info}"
+      "[Metrics] Active Batches: #{batch_count} | Erlang Procs: #{process_count} | Run Queue: #{run_queue} | Ports/Sockets: #{port_count} | Jobs Stream: #{jobs_len_str} | DLQ: #{dlq_len} | BadReq DLQ: #{bad_req_dlq_len} | Throughput: #{avg_targets_per_sec} msg/s (#{avg_batches_per_sec} batch/s)#{rate_info}#{cwnd_info}"
     )
 
     new_state = %{

@@ -210,6 +210,15 @@ defmodule Prism.Config do
   def calls_broadway_concurrency,
     do: Application.get_env(:prism, :calls_broadway_concurrency, 10)
 
+  @doc """
+  Kafka readers (BroadwayKafka producers) of the calls lane. Each reader fetches
+  its partitions one after another, so it should own only a couple of them.
+  """
+  def calls_producer_count, do: Application.get_env(:prism, :calls_producer_count, 25)
+
+  @doc "Longest a calls-lane fetch waits on a partition with nothing new (ms)"
+  def calls_fetch_max_wait_ms, do: Application.get_env(:prism, :calls_fetch_max_wait_ms, 100)
+
   @doc "Broadway processor concurrency for retry lane"
   def retry_broadway_concurrency,
     do: Application.get_env(:prism, :retry_broadway_concurrency, 10)

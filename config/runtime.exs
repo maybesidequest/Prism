@@ -90,6 +90,8 @@ if config_env() != :test do
       ),
     calls_lane_enabled: env!("PRISM_CALLS_LANE_ENABLED", :boolean, true),
     calls_broadway_concurrency: env!("PRISM_CALLS_BROADWAY_CONCURRENCY", :integer, 10),
+    calls_producer_count: env!("PRISM_CALLS_PRODUCER_COUNT", :integer, 25),
+    calls_fetch_max_wait_ms: env!("PRISM_CALLS_FETCH_MAX_WAIT_MS", :integer, 100),
     delayed_zset_key: env!("PRISM_DELAYED_ZSET_KEY", :string, "prism:delayed"),
     pubsub_channel: env!("PRISM_PUBSUB_CHANNEL", :string, "prism:wakeup"),
     delayed_scheduler_error_retry_ms:

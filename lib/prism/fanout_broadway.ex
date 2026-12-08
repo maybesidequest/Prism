@@ -40,6 +40,7 @@ defmodule Prism.FanoutBroadway do
       end
 
     transport_backend = Prism.EventBus.Config.transport_backend()
+    kafka_readers = kafka_reader_settings(lane)
 
     producer =
       if transport_backend == Prism.EventBus.Transport.Kafka do
@@ -57,11 +58,11 @@ defmodule Prism.FanoutBroadway do
                 session_timeout_seconds: 30,
                 rebalance_timeout_seconds: 30
               ],
-              fetch_config: [max_wait_time: 500],
+              fetch_config: [max_wait_time: kafka_readers.fetch_max_wait_ms],
               offset_reset_policy: offset_reset_policy
             ]
           },
-          concurrency: 5
+          concurrency: kafka_readers.count
         ]
       else
         [
@@ -94,6 +95,29 @@ defmodule Prism.FanoutBroadway do
       ]
     )
   end
+
+  @doc """
+  How many Kafka readers a lane runs and how long each fetch may wait on a
+  partition with nothing new.
+
+  A BroadwayKafka reader fetches its partitions one after another, and a fetch
+  on a quiet partition holds the reader for the whole wait. A reader with ten
+  quiet partitions and a 500 ms wait reads a new call up to five seconds late,
+  so the calls lane runs more readers, each with a couple of partitions and a
+  short wait.
+  """
+  @spec kafka_reader_settings(Prism.Lanes.t()) :: %{
+          count: pos_integer(),
+          fetch_max_wait_ms: pos_integer()
+        }
+  def kafka_reader_settings(:calls) do
+    %{
+      count: Prism.Config.calls_producer_count(),
+      fetch_max_wait_ms: Prism.Config.calls_fetch_max_wait_ms()
+    }
+  end
+
+  def kafka_reader_settings(_jobs), do: %{count: 5, fetch_max_wait_ms: 500}
 
   # Call targets carry the flag through sends and per-target retries, so their
   # sends skip the queue for the global rate cap.

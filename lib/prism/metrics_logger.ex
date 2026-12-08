@@ -90,11 +90,21 @@ defmodule Prism.MetricsLogger do
 
         rps ->
           {waits, max_wait_ms} = Prism.GlobalRate.take_wait_stats()
-          " | Rate cap: #{rps}/s (waited: #{waits}, longest #{max_wait_ms}ms)"
+          {call_waits, call_max_wait_ms} = Prism.GlobalRate.take_priority_wait_stats()
+
+          " | Rate cap: #{rps}/s (waited: #{waits}, longest #{max_wait_ms}ms; " <>
+            "calls waited: #{call_waits}, longest #{call_max_wait_ms}ms)"
+      end
+
+    calls_info =
+      if Prism.Config.channels_mode?() and Prism.Config.calls_lane_enabled?() do
+        " | Calls in-flight: #{Prism.ChannelDelivery.lane_inflight(:calls)}"
+      else
+        ""
       end
 
     Logger.info(
-      "[Metrics] Active Batches: #{batch_count} | Erlang Procs: #{process_count} | Run Queue: #{run_queue} | Ports/Sockets: #{port_count} | Jobs Stream: #{jobs_len_str} | DLQ: #{dlq_len} | BadReq DLQ: #{bad_req_dlq_len} | Throughput: #{avg_targets_per_sec} msg/s (#{avg_batches_per_sec} batch/s)#{rate_info}#{cwnd_info}"
+      "[Metrics] Active Batches: #{batch_count} | Erlang Procs: #{process_count} | Run Queue: #{run_queue} | Ports/Sockets: #{port_count} | Jobs Stream: #{jobs_len_str} | DLQ: #{dlq_len} | BadReq DLQ: #{bad_req_dlq_len} | Throughput: #{avg_targets_per_sec} msg/s (#{avg_batches_per_sec} batch/s)#{rate_info}#{calls_info}#{cwnd_info}"
     )
 
     new_state = %{

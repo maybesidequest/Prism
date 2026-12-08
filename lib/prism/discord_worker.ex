@@ -193,7 +193,8 @@ defmodule Prism.DiscordWorker do
                         headers,
                         body,
                         webhook_id,
-                        message_id
+                        message_id,
+                        priority: Prism.Lanes.priority_target?(target)
                       )
 
                     req_end = System.monotonic_time(:millisecond)
@@ -483,7 +484,9 @@ defmodule Prism.DiscordWorker do
             )
           else
             result =
-              HTTP.do_http_request(method, method_str, url, headers, body, webhook_id, message_id)
+              HTTP.do_http_request(method, method_str, url, headers, body, webhook_id, message_id,
+                priority: Prism.Lanes.priority_target?(target)
+              )
 
             case result do
               {:error, {:rate_limited, delay_ms}} ->

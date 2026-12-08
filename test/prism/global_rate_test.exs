@@ -46,6 +46,41 @@ defmodule Prism.GlobalRateTest do
 
   test "no cap means no wait" do
     assert GlobalRate.acquire(0) == :ok
+    assert GlobalRate.acquire_priority(0) == :ok
+  end
+
+  test "a call send does not wait behind hub sends, and hub sends make room for it" do
+    now = System.monotonic_time(:microsecond)
+    GlobalRate.reset(now)
+
+    # 100/s with a burst of 10: the 51st hub request waits 410ms.
+    for _ <- 1..50, do: GlobalRate.wait_us(100, now)
+
+    assert GlobalRate.priority_wait_us(100, now) == 0
+    # The call took a shared slot, so the next hub request starts one slot later.
+    assert GlobalRate.wait_us(100, now) == 420_000
+  end
+
+  test "calls on their own are spaced at the cap" do
+    now = System.monotonic_time(:microsecond)
+    GlobalRate.reset(now)
+
+    waits = for _ <- 1..13, do: GlobalRate.priority_wait_us(100, now)
+
+    assert Enum.take(waits, 10) == List.duplicate(0, 10)
+    assert Enum.drop(waits, 10) == [10_000, 20_000, 30_000]
+  end
+
+  test "call waits are counted apart from hub waits" do
+    GlobalRate.reset(System.monotonic_time(:microsecond))
+    GlobalRate.take_wait_stats()
+    GlobalRate.take_priority_wait_stats()
+
+    for _ <- 1..3, do: GlobalRate.acquire_priority(20)
+
+    assert {1, longest_ms} = GlobalRate.take_priority_wait_stats()
+    assert longest_ms in 40..60
+    assert GlobalRate.take_wait_stats() == {0, 0}
   end
 
   test "channels mode gets a cap unless one is set" do

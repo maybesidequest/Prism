@@ -39,6 +39,13 @@ defmodule Prism.Config do
   @doc "Consumer group name"
   def consumer_group, do: Application.get_env(:prism, :consumer_group, "prism:cg:fanout")
 
+  @doc "Consumer group of the calls lane (`Prism.Lanes`)"
+  def calls_consumer_group,
+    do: Application.get_env(:prism, :calls_consumer_group, consumer_group() <> ":calls")
+
+  @doc "True when call (lobby) jobs are delivered by their own lane (`Prism.Lanes`)"
+  def calls_lane_enabled?, do: Application.get_env(:prism, :calls_lane_enabled, true) == true
+
   # ── Delayed queue ──────────────────────────────────────────────────────
 
   @doc "Delayed queue ZSET key"
@@ -199,6 +206,10 @@ defmodule Prism.Config do
   @doc "Number of parallel FanoutBroadway producer instances (each owns its own Redis connection)"
   def fanout_producer_count, do: Application.get_env(:prism, :fanout_producer_count, 3)
 
+  @doc "Broadway processor concurrency for the calls lane"
+  def calls_broadway_concurrency,
+    do: Application.get_env(:prism, :calls_broadway_concurrency, 10)
+
   @doc "Broadway processor concurrency for retry lane"
   def retry_broadway_concurrency,
     do: Application.get_env(:prism, :retry_broadway_concurrency, 10)
@@ -256,6 +267,13 @@ defmodule Prism.Config do
   @doc "Most unfinished jobs across all partitions in `:channels` mode"
   def channel_max_inflight_jobs,
     do: Application.get_env(:prism, :channel_max_inflight_jobs, 1_000)
+
+  @doc """
+  Most unfinished call jobs in `:channels` mode. The calls lane has its own
+  budget so hub jobs can never use it up.
+  """
+  def channel_max_inflight_call_jobs,
+    do: Application.get_env(:prism, :channel_max_inflight_call_jobs, 200)
 
   @doc """
   Cap on Discord requests per second from this node, 0 for none. Unset (or

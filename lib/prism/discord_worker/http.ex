@@ -37,6 +37,9 @@ defmodule Prism.DiscordWorker.HTTP do
 
   @doc """
   Performs an HTTP request with OpenTelemetry tracing.
+
+  Pass `priority: true` for a call send (`Prism.Lanes`): it does not queue
+  behind hub sends for the global rate cap.
   """
   @spec do_http_request(
           atom(),
@@ -45,10 +48,11 @@ defmodule Prism.DiscordWorker.HTTP do
           keyword(),
           iodata() | nil,
           String.t(),
-          String.t() | nil
+          String.t() | nil,
+          keyword()
         ) ::
           {:ok, String.t() | nil} | {:error, term()}
-  def do_http_request(method, method_str, url, headers, body, webhook_id, message_id) do
+  def do_http_request(method, method_str, url, headers, body, webhook_id, message_id, opts \\ []) do
     OpenTelemetry.Tracer.with_span "prism.worker.http_request" do
       OpenTelemetry.Tracer.set_attributes([
         {:http_method, to_string(method)},
@@ -56,7 +60,16 @@ defmodule Prism.DiscordWorker.HTTP do
       ])
 
       result =
-        do_http_request_internal(method, method_str, url, headers, body, webhook_id, message_id)
+        do_http_request_internal(
+          method,
+          method_str,
+          url,
+          headers,
+          body,
+          webhook_id,
+          message_id,
+          Keyword.get(opts, :priority, false)
+        )
 
       case result do
         {:ok, _} ->
@@ -82,10 +95,19 @@ defmodule Prism.DiscordWorker.HTTP do
     end
   end
 
-  defp do_http_request_internal(method, method_str, url, headers, body, webhook_id, message_id) do
+  defp do_http_request_internal(
+         method,
+         method_str,
+         url,
+         headers,
+         body,
+         webhook_id,
+         message_id,
+         priority
+       ) do
     # Take the rate slot before a congestion-window token, so a request waiting
     # for its slot does not hold a token other requests could use.
-    :ok = Prism.GlobalRate.acquire()
+    :ok = if priority, do: Prism.GlobalRate.acquire_priority(), else: Prism.GlobalRate.acquire()
 
     with :ok <- maybe_acquire_cwnd() do
       try do

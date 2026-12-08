@@ -2,6 +2,10 @@ defmodule Prism.FanoutBroadway do
   @moduledoc """
   Broadway pipeline that reads fanout jobs (from Kafka or the Redis jobs stream)
   and delivers each job's message to its webhook targets.
+
+  It runs as the `:jobs` lane and, on Kafka, also as the `:calls` lane: a second
+  consumer group on the same topics that delivers only call jobs
+  (`Prism.Lanes`). Each lane acknowledges the other lane's jobs unread.
   """
 
   use Broadway
@@ -12,14 +16,28 @@ defmodule Prism.FanoutBroadway do
   alias Broadway.Message
   alias Prism.Helpers
 
+  # Where the calls lane starts the first time its consumer group joins, with no
+  # offsets of its own yet. Before the lane existed the jobs lane delivered
+  # call jobs; looking back this far picks up the ones it skipped during the
+  # rollout, and the per-send checkpoints skip any copy already sent.
+  @calls_lane_first_start_lookback_ms 15_000
+
   def start_link(opts) do
     lane = Keyword.fetch!(opts, :lane)
     name = Keyword.get(opts, :name, __MODULE__)
 
     stream_key = Prism.Config.stream_jobs()
     receive_interval = Prism.Config.jobs_receive_interval()
-    consumer_group = Prism.Config.consumer_group()
-    broadway_concurrency = Prism.Config.broadway_concurrency()
+
+    {consumer_group, broadway_concurrency, offset_reset_policy} =
+      case lane do
+        :calls ->
+          {Prism.Config.calls_consumer_group(), Prism.Config.calls_broadway_concurrency(),
+           {:timestamp, System.system_time(:millisecond) - @calls_lane_first_start_lookback_ms}}
+
+        _jobs ->
+          {Prism.Config.consumer_group(), Prism.Config.broadway_concurrency(), :latest}
+      end
 
     transport_backend = Prism.EventBus.Config.transport_backend()
 
@@ -40,7 +58,7 @@ defmodule Prism.FanoutBroadway do
                 rebalance_timeout_seconds: 30
               ],
               fetch_config: [max_wait_time: 500],
-              offset_reset_policy: :latest
+              offset_reset_policy: offset_reset_policy
             ]
           },
           concurrency: 5
@@ -65,6 +83,7 @@ defmodule Prism.FanoutBroadway do
 
     Broadway.start_link(__MODULE__,
       name: name,
+      context: %{lane: lane},
       producer: producer,
       processors: [
         default: [
@@ -75,6 +94,11 @@ defmodule Prism.FanoutBroadway do
       ]
     )
   end
+
+  # Call targets carry the flag through sends and per-target retries, so their
+  # sends skip the queue for the global rate cap.
+  defp mark_priority(target, :calls), do: Map.put(target, "priority", true)
+  defp mark_priority(target, _lane), do: target
 
   defp extract_payload_and_time(data) do
     case data do
@@ -167,26 +191,35 @@ defmodule Prism.FanoutBroadway do
   defp blank?(value), do: is_nil(value) or value == ""
 
   @impl true
-  def handle_message(_, %Message{data: data} = message, _) do
-    contract = validate_job_contract(message)
+  def handle_message(_, %Message{data: data} = message, context) do
+    lane = lane_of(context)
 
-    if match?({:error, _}, contract) do
-      {:error, reason} = contract
-      Logger.error("Rejected Prism job that violated the Polarizer contract: #{reason}")
-      Message.failed(message, {:invalid_contract, reason})
+    # The other lane reads the same topics and delivers this one.
+    if Prism.Lanes.owner(message) != lane do
+      message
     else
-      handle_valid_message(data, message)
+      case validate_job_contract(message) do
+        {:error, reason} ->
+          Logger.error("Rejected Prism job that violated the Polarizer contract: #{reason}")
+          Message.failed(message, {:invalid_contract, reason})
+
+        _valid ->
+          handle_valid_message(data, message, lane)
+      end
     end
   end
 
-  defp handle_valid_message(data, message) do
+  defp lane_of(%{lane: :calls}), do: :calls
+  defp lane_of(_context), do: :jobs
+
+  defp handle_valid_message(data, message, lane) do
     case defer_until_retry_deadline(message) do
       :deferred -> message
-      :due -> handle_due_message(data, message)
+      :due -> handle_due_message(data, message, lane)
     end
   end
 
-  defp handle_due_message(data, message) do
+  defp handle_due_message(data, message, lane) do
     if Prism.Config.backpressure_enabled?() and Prism.RateLimit.unhealthy?() do
       delay_ms = Prism.RateLimit.backoff_ms()
       publish_retry_job!(message, delay_ms, :backpressure)
@@ -230,6 +263,7 @@ defmodule Prism.FanoutBroadway do
                 "overrides" => overrides,
                 "polarizer_action_id" => payload.action_id
               }
+              |> mark_priority(lane)
             end)
 
           action = if payload.action == "", do: "execute", else: payload.action
@@ -294,6 +328,7 @@ defmodule Prism.FanoutBroadway do
               cond do
                 Prism.Config.channels_mode?() ->
                   Prism.ChannelDelivery.submit(message, %{
+                    lane: lane,
                     action: action,
                     batch_id: batch_id,
                     discord_payload: discord_payload,

@@ -150,6 +150,7 @@ defmodule Prism.Application do
             id: :"fanout_broadway_jobs_#{i}"
           )
         end ++
+        calls_lane_children(transport_backend) ++
         [
           Supervisor.child_spec(
             {Prism.RetryBroadway, [name: Prism.RetryBroadway]},
@@ -162,5 +163,22 @@ defmodule Prism.Application do
 
     Logger.info("[Prism] Application supervisor starting children...")
     Supervisor.start_link(children, opts)
+  end
+
+  # Call jobs get their own consumer group, so a burst from a big hub cannot
+  # hold them up (`Prism.Lanes`). Only Kafka jobs carry the scope key the lanes
+  # sort by.
+  defp calls_lane_children(transport_backend) do
+    if Prism.Config.calls_lane_enabled?() and
+         transport_backend == Prism.EventBus.Transport.Kafka do
+      [
+        Supervisor.child_spec(
+          {Prism.FanoutBroadway, [name: Prism.FanoutBroadway.Calls, lane: :calls]},
+          id: :fanout_broadway_calls
+        )
+      ]
+    else
+      []
+    end
   end
 end

@@ -22,7 +22,9 @@ defmodule Prism.ChannelDelivery do
 
   A partition stops reading once it has
   `PRISM_CHANNEL_MAX_INFLIGHT_JOBS_PER_PARTITION` unfinished jobs, and every
-  partition stops at `PRISM_CHANNEL_MAX_INFLIGHT_JOBS`.
+  partition stops at `PRISM_CHANNEL_MAX_INFLIGHT_JOBS`. The calls lane
+  (`Prism.Lanes`) counts its jobs apart and stops at
+  `PRISM_CHANNEL_MAX_INFLIGHT_CALL_JOBS`, so hub jobs cannot use up its room.
   """
 
   require Logger
@@ -53,13 +55,14 @@ defmodule Prism.ChannelDelivery do
   """
   @spec submit(Message.t(), map()) :: Message.t()
   def submit(%Message{} = message, job) do
+    lane = Map.get(job, :lane, :jobs)
     partition = partition_key(message)
-    wait_for_capacity(partition)
-    add_inflight(partition, 1)
+    wait_for_capacity(lane, partition)
+    add_inflight(lane, partition, 1)
 
     case Task.Supervisor.start_child(
            Prism.ChannelDelivery.TaskSup,
-           fn -> run_job(message, job, partition) end,
+           fn -> run_job(message, job, lane, partition) end,
            shutdown: @task_shutdown_ms
          ) do
       {:ok, pid} ->
@@ -71,7 +74,7 @@ defmodule Prism.ChannelDelivery do
           catch
             kind, reason ->
               Process.exit(pid, :kill)
-              add_inflight(partition, -1)
+              add_inflight(lane, partition, -1)
               :erlang.raise(kind, reason, __STACKTRACE__)
           end
 
@@ -79,7 +82,7 @@ defmodule Prism.ChannelDelivery do
         %{message | acknowledger: Broadway.NoopAcknowledger.init()}
 
       {:error, reason} ->
-        add_inflight(partition, -1)
+        add_inflight(lane, partition, -1)
 
         Logger.error(
           "Could not start a task for batch #{job.batch_id} (#{inspect(reason)}); delivering it in place"
@@ -91,9 +94,13 @@ defmodule Prism.ChannelDelivery do
   end
 
   @doc false
-  def inflight(partition), do: lookup(partition)
+  def inflight(partition, lane \\ :jobs), do: lookup({lane, partition})
 
-  defp run_job(message, job, partition) do
+  @doc "Unfinished jobs of one lane, across all partitions."
+  @spec lane_inflight(Prism.Lanes.t()) :: non_neg_integer()
+  def lane_inflight(lane), do: lookup({:lane, lane})
+
+  defp run_job(message, job, lane, partition) do
     # On shutdown the supervisor's exit signal becomes a message, so a job that
     # has started gets its shutdown time to finish instead of stopping mid-send.
     Process.flag(:trap_exit, true)
@@ -107,7 +114,7 @@ defmodule Prism.ChannelDelivery do
         after
           ChannelSequencer.release_owner(self())
           Prism.AsyncBatchCounter.decrement()
-          add_inflight(partition, -1)
+          add_inflight(lane, partition, -1)
         end
     after
       @go_timeout_ms ->
@@ -183,25 +190,29 @@ defmodule Prism.ChannelDelivery do
 
   # ── Capacity ──────────────────────────────────────────────────────────
 
-  defp wait_for_capacity(partition) do
+  defp wait_for_capacity(lane, partition) do
     per_partition = Prism.Config.channel_max_inflight_jobs_per_partition()
-    total = Prism.Config.channel_max_inflight_jobs()
 
-    if lookup(partition) >= per_partition or Prism.AsyncBatchCounter.count() >= total do
+    if lookup({lane, partition}) >= per_partition or
+         lookup({:lane, lane}) >= lane_limit(lane) do
       Process.sleep(@capacity_poll_ms)
-      wait_for_capacity(partition)
+      wait_for_capacity(lane, partition)
     else
       :ok
     end
   end
 
+  defp lane_limit(:calls), do: Prism.Config.channel_max_inflight_call_jobs()
+  defp lane_limit(_jobs), do: Prism.Config.channel_max_inflight_jobs()
+
   defp partition_key(%Message{metadata: metadata}) do
     {Map.get(metadata, :topic, :default), Map.get(metadata, :partition, 0)}
   end
 
-  defp add_inflight(partition, delta) do
+  defp add_inflight(lane, partition, delta) do
     init()
-    :ets.update_counter(@table, partition, delta, {partition, 0})
+    :ets.update_counter(@table, {lane, partition}, delta, {{lane, partition}, 0})
+    :ets.update_counter(@table, {:lane, lane}, delta, {{:lane, lane}, 0})
   end
 
   defp lookup(partition) do

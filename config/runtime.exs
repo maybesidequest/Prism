@@ -82,6 +82,14 @@ if config_env() != :test do
     stream_jobs: stream_jobs,
     redis_retry_stream: env!("REDIS_RETRY_STREAM", :string, "prism.stream.retries"),
     consumer_group: env!("PRISM_CONSUMER_GROUP", :string, "prism:cg:fanout"),
+    calls_consumer_group:
+      env!(
+        "PRISM_CALLS_CONSUMER_GROUP",
+        :string,
+        env!("PRISM_CONSUMER_GROUP", :string, "prism:cg:fanout") <> ":calls"
+      ),
+    calls_lane_enabled: env!("PRISM_CALLS_LANE_ENABLED", :boolean, true),
+    calls_broadway_concurrency: env!("PRISM_CALLS_BROADWAY_CONCURRENCY", :integer, 10),
     delayed_zset_key: env!("PRISM_DELAYED_ZSET_KEY", :string, "prism:delayed"),
     pubsub_channel: env!("PRISM_PUBSUB_CHANNEL", :string, "prism:wakeup"),
     delayed_scheduler_error_retry_ms:
@@ -103,6 +111,7 @@ if config_env() != :test do
     channel_max_inflight_jobs_per_partition:
       env!("PRISM_CHANNEL_MAX_INFLIGHT_JOBS_PER_PARTITION", :integer, 100),
     channel_max_inflight_jobs: env!("PRISM_CHANNEL_MAX_INFLIGHT_JOBS", :integer, 1_000),
+    channel_max_inflight_call_jobs: env!("PRISM_CHANNEL_MAX_INFLIGHT_CALL_JOBS", :integer, 200),
     global_max_rps: env!("PRISM_GLOBAL_MAX_RPS", :integer, -1),
     backpressure_enabled: env!("PRISM_BACKPRESSURE_ENABLED", :boolean, true),
     backpressure_max_backoff_ms: env!("PRISM_BACKPRESSURE_MAX_BACKOFF_MS", :integer, 600_000),

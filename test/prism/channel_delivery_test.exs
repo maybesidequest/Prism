@@ -62,6 +62,9 @@ defmodule Prism.ChannelDeliveryTest do
       backpressure_enabled: false,
       global_max_rps: 0,
       channel_max_inflight_jobs_per_partition: 100,
+      channel_max_inflight_jobs: 1_000,
+      channel_max_inflight_call_jobs: 200,
+      calls_lane_enabled: true,
       congestion_control_enabled: false
     }
 
@@ -240,6 +243,79 @@ defmodule Prism.ChannelDeliveryTest do
              ~r/Slow delivery for batch #{behind.batch_id}: .*longest channel wait (1[0-9]{3})ms.*mode channels/
   end
 
+  describe "calls lane" do
+    test "each lane delivers only its own jobs" do
+      call_hook = webhook()
+      hub_hook = webhook()
+      call = job([target(call_hook)])
+      hub = job([target(hub_hook)])
+
+      # Each lane hands the other's job back untouched, to be acknowledged unread.
+      skipped_call = submit(call, 1, 7, key: "LOBBY:call-1", lane: :jobs)
+      skipped_hub = submit(hub, 2, 7, key: "HUB:hub-1", lane: :calls)
+      assert skipped_call.acknowledger == {TestAck, self(), %{offset: 1}}
+      assert skipped_hub.acknowledger == {TestAck, self(), %{offset: 2}}
+      Process.sleep(200)
+      assert requests_for([call_hook, hub_hook]) == []
+
+      submit(call, 1, 7, key: "LOBBY:call-1", lane: :calls)
+      submit(hub, 2, 7, key: "HUB:hub-1", lane: :jobs)
+      assert await_callback(call.batch_id, 2_000)["message_ids"] |> webhook_ids() == [call_hook]
+      assert await_callback(hub.batch_id, 2_000)["message_ids"] |> webhook_ids() == [hub_hook]
+    end
+
+    test "a call is read and sent while hub jobs have used up their room" do
+      Application.put_env(:prism, :channel_max_inflight_jobs, 1)
+      submit(job([target(webhook(delay_ms: @slow_ms))]), 1, 7, key: "HUB:big")
+
+      call_hook = webhook()
+      call = job([target(call_hook)])
+
+      {call_us, _} =
+        :timer.tc(fn -> submit(call, 2, 9, key: "LOBBY:call-2", lane: :calls) end)
+
+      assert call_us < 300_000
+      assert await_callback(call.batch_id, 800)["message_ids"] |> webhook_ids() == [call_hook]
+      assert_receive {:acked, 2}, 500
+      refute_received {:acked, 1}
+
+      # Another hub job still waits for the hub lane's room.
+      {hub_us, _} = :timer.tc(fn -> submit(job([target(webhook())]), 3, 11, key: "HUB:other") end)
+      assert hub_us >= (@slow_ms - 400) * 1_000
+      assert_receive {:acked, 3}, 2_000
+    end
+
+    test "a call send does not queue behind hub sends for the rate cap" do
+      Application.put_env(:prism, :global_max_rps, 10)
+      now = System.monotonic_time(:microsecond)
+      Prism.GlobalRate.reset(now)
+      # Hub sends already hold the next 1.5 seconds of slots.
+      for _ <- 1..15, do: Prism.GlobalRate.wait_us(10, now)
+
+      call_hook = webhook()
+      hub_hook = webhook()
+      call = job([target(call_hook)])
+      hub = job([target(hub_hook)])
+
+      submit(hub, 1, 7, key: "HUB:busy")
+      submit(call, 2, 9, key: "LOBBY:call-3", lane: :calls)
+
+      assert await_callback(call.batch_id, 700)["message_ids"] |> webhook_ids() == [call_hook]
+      assert requests_for([hub_hook]) == []
+      assert_receive {:acked, 1}, 2_500
+    end
+
+    test "with the calls lane off, the jobs lane delivers call jobs" do
+      Application.put_env(:prism, :calls_lane_enabled, false)
+      call_hook = webhook()
+      call = job([target(call_hook)])
+
+      submit(call, 1, 7, key: "LOBBY:call-4")
+
+      assert await_callback(call.batch_id, 2_000)["message_ids"] |> webhook_ids() == [call_hook]
+    end
+  end
+
   # ── Helpers ──────────────────────────────────────────────────────────
 
   # Random rather than System.unique_integer/1: that restarts with every test
@@ -309,16 +385,21 @@ defmodule Prism.ChannelDeliveryTest do
     )
   end
 
-  defp submit(payload, offset, partition \\ 7) do
+  # `key:` is the Kafka key Polarizer sets (`HUB:<id>` or `LOBBY:<id>`) and
+  # `lane:` the pipeline reading it.
+  defp submit(payload, offset, partition \\ 7, opts \\ []) do
     {:ok, iodata, _size} = Prism.PrismStreamPayload.encode(payload)
+    metadata = %{topic: "prism.stream.jobs", partition: partition, offset: offset}
 
     message = %Broadway.Message{
       data: IO.iodata_to_binary(iodata),
-      metadata: %{topic: "prism.stream.jobs", partition: partition, offset: offset},
+      metadata: if(opts[:key], do: Map.put(metadata, :key, opts[:key]), else: metadata),
       acknowledger: {TestAck, self(), %{offset: offset}}
     }
 
-    Prism.FanoutBroadway.handle_message(:default, message, %{})
+    Prism.FanoutBroadway.handle_message(:default, message, %{
+      lane: Keyword.get(opts, :lane, :jobs)
+    })
   end
 
   # Batch callbacks are plain JSON; other events on this transport are protobuf

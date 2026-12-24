@@ -20,9 +20,11 @@ defmodule Prism.CongestionWindow do
   require Logger
 
   @table_name :prism_4xx_budget
-  @cwnd_key :prism_cwnd_effective
+  @state_table :prism_cwnd_state
   @atomics_key :prism_cwnd_atomics
   @in_flight_idx 1
+  @cwnd_idx 2
+  @count_4xx_idx 3
 
   # EWMA alpha for RTT estimation (RFC 6298)
   @ewma_alpha 0.125
@@ -43,7 +45,7 @@ defmodule Prism.CongestionWindow do
 
   defp take_token(atomics_ref) do
     new_val = :atomics.add_get(atomics_ref, @in_flight_idx, 1)
-    cwnd = :persistent_term.get(@cwnd_key, Prism.Config.cwnd_min())
+    cwnd = :atomics.get(atomics_ref, @cwnd_idx)
 
     if new_val <= cwnd do
       :ok
@@ -71,7 +73,7 @@ defmodule Prism.CongestionWindow do
 
   defp estimate_backoff_ms(in_flight, cwnd) do
     overflow = max(in_flight - cwnd, 1)
-    rtt = :persistent_term.get(:prism_cwnd_estimated_rtt, 100.0)
+    rtt = estimated_rtt()
     min(trunc(overflow * rtt / max(cwnd, 1)), 5_000)
   end
 
@@ -106,17 +108,41 @@ defmodule Prism.CongestionWindow do
 
   # ── Public API (Observability - Zero Cost Reads) ────────────────────────────
 
-  def window_size, do: :persistent_term.get(@cwnd_key, Prism.Config.cwnd_initial())
-  def cubic_window, do: :persistent_term.get(:prism_cwnd_cubic, float_cwnd_initial())
-  def safety_window, do: :persistent_term.get(:prism_cwnd_safety, float_cwnd_max())
-  def phase, do: :persistent_term.get(:prism_cwnd_phase, :slow_start)
-  def w_max, do: :persistent_term.get(:prism_cwnd_w_max, float_cwnd_initial())
-  def budget_count, do: :persistent_term.get(:prism_cwnd_4xx_count, 0)
-  def estimated_rtt, do: :persistent_term.get(:prism_cwnd_estimated_rtt, 100.0)
+  def window_size do
+    case :persistent_term.get(@atomics_key, nil) do
+      nil -> Prism.Config.cwnd_initial()
+      atomics_ref -> :atomics.get(atomics_ref, @cwnd_idx)
+    end
+  end
+
+  def cubic_window, do: get_state(:cubic, float_cwnd_initial())
+  def safety_window, do: get_state(:safety, float_cwnd_max())
+  def phase, do: get_state(:phase, :slow_start)
+  def w_max, do: get_state(:w_max, float_cwnd_initial())
+
+  def budget_count do
+    case :persistent_term.get(@atomics_key, nil) do
+      nil -> 0
+      atomics_ref -> :atomics.get(atomics_ref, @count_4xx_idx)
+    end
+  end
+
+  def estimated_rtt, do: get_state(:estimated_rtt, 100.0)
 
   def in_flight do
-    atomics_ref = :persistent_term.get(@atomics_key, nil)
-    if atomics_ref, do: :atomics.get(atomics_ref, @in_flight_idx), else: 0
+    case :persistent_term.get(@atomics_key, nil) do
+      nil -> 0
+      atomics_ref -> :atomics.get(atomics_ref, @in_flight_idx)
+    end
+  end
+
+  defp get_state(key, default) do
+    case :ets.lookup(@state_table, key) do
+      [{^key, value}] -> value
+      [] -> default
+    end
+  rescue
+    ArgumentError -> default
   end
 
   def budget_utilization do
@@ -139,13 +165,23 @@ defmodule Prism.CongestionWindow do
   end
 
   defp start_window do
-    # Initialize ETS for 4xx tracking
+    # Initialize ETS for 4xx tracking and mutable observability state
     :ets.new(@table_name, [:ordered_set, :public, :named_table, read_concurrency: true])
+    :ets.new(@state_table, [:set, :public, :named_table, read_concurrency: true])
 
-    # Initialize Atomics for hot path
-    atomics_ref = :atomics.new(1, signed: false)
+    :ets.insert(@state_table, [
+      {:cubic, float_cwnd_initial()},
+      {:safety, float_cwnd_max()},
+      {:phase, :slow_start},
+      {:w_max, float_cwnd_initial()},
+      {:estimated_rtt, 100.0}
+    ])
+
+    # Initialize write-once atomics ref for hot path (in_flight, cwnd, 4xx count)
+    atomics_ref = :atomics.new(3, signed: true)
+    :atomics.put(atomics_ref, @cwnd_idx, Prism.Config.cwnd_initial())
+    :atomics.put(atomics_ref, @count_4xx_idx, 0)
     :persistent_term.put(@atomics_key, atomics_ref)
-    :persistent_term.put(@cwnd_key, Prism.Config.cwnd_initial())
 
     now = System.monotonic_time(:millisecond)
 
@@ -166,6 +202,7 @@ defmodule Prism.CongestionWindow do
     }
 
     state = %{
+      atomics_ref: atomics_ref,
       cubic: cubic_state,
       probe_timer: nil,
       successes_since_probe: 0
@@ -186,7 +223,7 @@ defmodule Prism.CongestionWindow do
     new_rtt = (1 - @ewma_alpha) * cubic.estimated_rtt + @ewma_alpha * rtt_ms
     new_cubic = %{cubic | estimated_rtt: new_rtt}
 
-    :persistent_term.put(:prism_cwnd_estimated_rtt, new_rtt)
+    :ets.insert(@state_table, {:estimated_rtt, new_rtt})
 
     {:noreply,
      %{state | cubic: new_cubic, successes_since_probe: state.successes_since_probe + 1}}
@@ -244,11 +281,14 @@ defmodule Prism.CongestionWindow do
       safety_cwnd = compute_safety_cwnd(count_4xx_in_window())
       effective = max(trunc(min(new_cwnd, safety_cwnd)), Prism.Config.cwnd_min())
 
-      :persistent_term.put(@cwnd_key, effective)
-      :persistent_term.put(:prism_cwnd_cubic, new_cwnd)
-      :persistent_term.put(:prism_cwnd_safety, safety_cwnd)
-      :persistent_term.put(:prism_cwnd_phase, :concave)
-      :persistent_term.put(:prism_cwnd_w_max, new_w_max)
+      :atomics.put(state.atomics_ref, @cwnd_idx, effective)
+
+      :ets.insert(@state_table, [
+        {:cubic, new_cwnd},
+        {:safety, safety_cwnd},
+        {:phase, :concave},
+        {:w_max, new_w_max}
+      ])
 
       Logger.info(
         "[CongestionWindow] Decrease (beta=#{beta}). New cwnd=#{trunc(new_cwnd)}, W_max=#{trunc(new_w_max)}"
@@ -306,12 +346,15 @@ defmodule Prism.CongestionWindow do
     # 4. Apply min() and publish
     effective = max(trunc(min(cubic_cwnd, safety_cwnd)), Prism.Config.cwnd_min())
 
-    :persistent_term.put(@cwnd_key, effective)
-    :persistent_term.put(:prism_cwnd_cubic, cubic_cwnd)
-    :persistent_term.put(:prism_cwnd_safety, safety_cwnd)
-    :persistent_term.put(:prism_cwnd_phase, new_cubic.phase)
-    :persistent_term.put(:prism_cwnd_w_max, new_cubic.w_max)
-    :persistent_term.put(:prism_cwnd_4xx_count, count_4xx)
+    :atomics.put(state.atomics_ref, @cwnd_idx, effective)
+    :atomics.put(state.atomics_ref, @count_4xx_idx, count_4xx)
+
+    :ets.insert(@state_table, [
+      {:cubic, cubic_cwnd},
+      {:safety, safety_cwnd},
+      {:phase, new_cubic.phase},
+      {:w_max, new_cubic.w_max}
+    ])
 
     schedule_probe()
     {:noreply, %{state | cubic: new_cubic, successes_since_probe: 0}}

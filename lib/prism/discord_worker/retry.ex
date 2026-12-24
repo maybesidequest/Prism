@@ -24,7 +24,8 @@ defmodule Prism.DiscordWorker.Retry do
           integer(),
           integer(),
           String.t() | nil,
-          atom()
+          atom(),
+          keyword()
         ) :: :ok | {:error, term()}
   def spawn_retry(
         action,
@@ -39,22 +40,33 @@ defmodule Prism.DiscordWorker.Retry do
         delay_ms,
         attempt,
         parent_msg_id,
-        reason
+        reason,
+        opts \\ []
       ) do
-    payload = %{
-      "action" => action,
-      "target" => target,
-      "method" => to_string(method),
-      "url" => url,
-      "headers" => Enum.into(headers, %{}),
-      "body" => if(is_nil(body), do: nil, else: IO.iodata_to_binary(body)),
-      "webhook_id" => webhook_id,
-      "message_id" => message_id,
-      "batch_id" => batch_id,
-      "attempt" => attempt,
-      "parent_msg_id" => parent_msg_id,
-      "reason" => to_string(reason)
-    }
+    first_enqueued_at_ms =
+      case Keyword.get(opts, :first_enqueued_at_ms) do
+        ts when is_integer(ts) -> ts
+        _ -> System.system_time(:millisecond)
+      end
+
+    payload =
+      %{
+        "action" => action,
+        "target" => target,
+        "method" => to_string(method),
+        "url" => url,
+        "headers" => Enum.into(headers, %{}),
+        "body" => if(is_nil(body), do: nil, else: IO.iodata_to_binary(body)),
+        "webhook_id" => webhook_id,
+        "message_id" => message_id,
+        "batch_id" => batch_id,
+        "attempt" => attempt,
+        "parent_msg_id" => parent_msg_id,
+        "reason" => to_string(reason),
+        "first_enqueued_at_ms" => first_enqueued_at_ms
+      }
+      |> maybe_put("hub_id", Keyword.get(opts, :hub_id))
+      |> maybe_put("author_id", Keyword.get(opts, :author_id))
 
     Logger.info(
       "Scheduling retry for webhook_id=#{webhook_id} reason=#{reason} delay=#{delay_ms}ms attempt=#{attempt}"
@@ -62,4 +74,10 @@ defmodule Prism.DiscordWorker.Retry do
 
     Prism.DelayedQueue.enqueue(payload, delay_ms)
   end
+
+  defp maybe_put(map, key, value) when is_binary(value) and value != "" do
+    Map.put(map, key, value)
+  end
+
+  defp maybe_put(map, _key, _value), do: map
 end

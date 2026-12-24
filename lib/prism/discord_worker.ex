@@ -42,6 +42,12 @@ defmodule Prism.DiscordWorker do
     skip_checkpoint_write = Keyword.get(opts, :skip_checkpoint_write, false)
     parent_msg_id = if action == "execute", do: parent_message_id, else: nil
 
+    retry_opts = [
+      first_enqueued_at_ms: enqueued_at || System.system_time(:millisecond),
+      hub_id: Keyword.get(opts, :hub_id),
+      author_id: Keyword.get(opts, :author_id)
+    ]
+
     if is_binary(webhook_id) and is_binary(webhook_token) do
       base_url = "#{Prism.Config.discord_base_url()}/api/webhooks/#{webhook_id}/#{webhook_token}"
       thread_id = Map.get(target, "thread_id")
@@ -129,7 +135,8 @@ defmodule Prism.DiscordWorker do
                     delay_ms,
                     1,
                     parent_msg_id,
-                    :rate_limited
+                    :rate_limited,
+                    retry_opts
                   )
 
                   {:error, {:rate_limited, delay_ms}}
@@ -171,7 +178,8 @@ defmodule Prism.DiscordWorker do
                       rate_limit_delay_ms,
                       1,
                       parent_msg_id,
-                      :rate_limited
+                      :rate_limited,
+                      retry_opts
                     )
 
                     {:error, {:rate_limited, rate_limit_delay_ms}}
@@ -247,7 +255,8 @@ defmodule Prism.DiscordWorker do
                           delay_ms,
                           1,
                           parent_msg_id,
-                          :rate_limited
+                          :rate_limited,
+                          retry_opts
                         )
 
                         {:error, {:rate_limited, delay_ms}}
@@ -268,7 +277,8 @@ defmodule Prism.DiscordWorker do
                           delay_ms,
                           1,
                           parent_msg_id,
-                          :congestion_backoff
+                          :congestion_backoff,
+                          retry_opts
                         )
 
                         {:error, {:congestion_backoff, delay_ms}}
@@ -289,7 +299,8 @@ defmodule Prism.DiscordWorker do
                           Prism.Config.server_error_base_delay_ms(),
                           1,
                           parent_msg_id,
-                          :server_error
+                          :server_error,
+                          retry_opts
                         )
 
                         {:ok, nil}
@@ -310,7 +321,8 @@ defmodule Prism.DiscordWorker do
                           Prism.Config.network_error_base_delay_ms(),
                           1,
                           parent_msg_id,
-                          :network_error
+                          :network_error,
+                          retry_opts
                         )
 
                         {:ok, nil}
@@ -334,7 +346,8 @@ defmodule Prism.DiscordWorker do
                           Prism.Config.network_error_base_delay_ms(),
                           1,
                           parent_msg_id,
-                          :message_not_found_transient
+                          :message_not_found_transient,
+                          retry_opts
                         )
 
                         {:ok, nil}
@@ -382,10 +395,24 @@ defmodule Prism.DiscordWorker do
     source_message_id =
       payload["source_message_id"] || payload["parent_msg_id"] || payload["batch_id"]
 
+    hub_id = payload["hub_id"]
+    author_id = payload["author_id"]
+    first_enqueued_at_ms = parse_first_enqueued_at_ms(payload["first_enqueued_at_ms"])
+
+    retry_opts = [
+      first_enqueued_at_ms: first_enqueued_at_ms,
+      hub_id: hub_id,
+      author_id: author_id
+    ]
+
     # Deletes are exempt from the cancel gate: the flag marks a source message as
     # gone, which is precisely when its copies still need removing.
-    if payload["action"] != "delete" && source_message_id &&
-         Prism.CancelChecker.cancelled?(source_message_id) do
+    if payload["action"] != "delete" and
+         Prism.CancelChecker.cancelled?(source_message_id,
+           hub_id: hub_id,
+           author_id: author_id,
+           enqueued_at_ms: first_enqueued_at_ms
+         ) do
       Logger.info("RetryBroadway: skipping cancelled retry for #{source_message_id}")
     else
       action = payload["action"]
@@ -431,7 +458,8 @@ defmodule Prism.DiscordWorker do
           delay_ms,
           attempt,
           parent_msg_id,
-          :rate_limited
+          :rate_limited,
+          retry_opts
         )
       else
         if dead_cache_hit?(action, webhook_id, message_id) do
@@ -464,10 +492,10 @@ defmodule Prism.DiscordWorker do
 
           if should_defer do
             Logger.debug(
-              "Retry pre-flight rate limit triggered for webhook_id=#{webhook_id} with long TTL=#{rate_limit_delay_ms}ms. Rescheduling immediately."
+              "Retry pre-flight rate limit triggered for webhook_id=#{webhook_id} with long TTL=#{rate_limit_delay_ms}ms."
             )
 
-            Retry.spawn_retry(
+            retry_or_fail(
               action,
               target,
               method,
@@ -480,7 +508,9 @@ defmodule Prism.DiscordWorker do
               rate_limit_delay_ms,
               attempt,
               parent_msg_id,
-              :rate_limited
+              :rate_limited,
+              Prism.Config.rate_limit_max_retries(),
+              retry_opts
             )
           else
             result =
@@ -490,7 +520,7 @@ defmodule Prism.DiscordWorker do
 
             case result do
               {:error, {:rate_limited, delay_ms}} ->
-                Retry.spawn_retry(
+                retry_or_fail(
                   action,
                   target,
                   method,
@@ -501,13 +531,15 @@ defmodule Prism.DiscordWorker do
                   message_id,
                   batch_id,
                   delay_ms,
-                  attempt + 1,
+                  attempt,
                   parent_msg_id,
-                  :rate_limited
+                  :rate_limited,
+                  Prism.Config.rate_limit_max_retries(),
+                  retry_opts
                 )
 
               {:error, {:congestion_backoff, delay_ms}} ->
-                Retry.spawn_retry(
+                retry_or_fail(
                   action,
                   target,
                   method,
@@ -518,9 +550,11 @@ defmodule Prism.DiscordWorker do
                   message_id,
                   batch_id,
                   delay_ms,
-                  attempt + 1,
+                  attempt,
                   parent_msg_id,
-                  :congestion_backoff
+                  :congestion_backoff,
+                  Prism.Config.congestion_max_retries(),
+                  retry_opts
                 )
 
               {:error, {:server_error, _}} ->
@@ -553,7 +587,8 @@ defmodule Prism.DiscordWorker do
                     delay_ms,
                     attempt + 1,
                     parent_msg_id,
-                    :server_error
+                    :server_error,
+                    retry_opts
                   )
                 end
 
@@ -587,7 +622,8 @@ defmodule Prism.DiscordWorker do
                     delay_ms,
                     attempt + 1,
                     parent_msg_id,
-                    :network_error
+                    :network_error,
+                    retry_opts
                   )
                 end
 
@@ -629,7 +665,8 @@ defmodule Prism.DiscordWorker do
                     delay_ms,
                     attempt + 1,
                     parent_msg_id,
-                    :message_not_found_transient
+                    :message_not_found_transient,
+                    retry_opts
                   )
                 end
 
@@ -711,6 +748,83 @@ defmodule Prism.DiscordWorker do
           end
         end
       end
+    end
+  end
+
+  defp parse_first_enqueued_at_ms(ts) when is_integer(ts), do: ts
+  defp parse_first_enqueued_at_ms(_), do: System.system_time(:millisecond)
+
+  defp retry_terminal_reason(method, attempt, max_retries, first_enqueued_at_ms, exhausted_reason) do
+    if method == :delete do
+      nil
+    else
+      now_ms = System.system_time(:millisecond)
+
+      cond do
+        now_ms - first_enqueued_at_ms > Prism.Config.retry_max_age_ms() ->
+          :retry_expired
+
+        attempt >= max_retries ->
+          exhausted_reason
+
+        true ->
+          nil
+      end
+    end
+  end
+
+  defp retry_or_fail(
+         action,
+         target,
+         method,
+         url,
+         headers,
+         body,
+         webhook_id,
+         message_id,
+         batch_id,
+         delay_ms,
+         attempt,
+         parent_msg_id,
+         reason,
+         max_retries,
+         retry_opts
+       ) do
+    first_enqueued_at_ms = Keyword.fetch!(retry_opts, :first_enqueued_at_ms)
+
+    case retry_terminal_reason(method, attempt, max_retries, first_enqueued_at_ms, reason) do
+      nil ->
+        Retry.spawn_retry(
+          action,
+          target,
+          method,
+          url,
+          headers,
+          body,
+          webhook_id,
+          message_id,
+          batch_id,
+          delay_ms,
+          attempt + 1,
+          parent_msg_id,
+          reason,
+          retry_opts
+        )
+
+      terminal_reason ->
+        Logger.warning(
+          "Stopping retry for webhook_id=#{webhook_id} batch_id=#{batch_id} " <>
+            "reason=#{terminal_reason} attempt=#{attempt}"
+        )
+
+        Callbacks.publish_partial(
+          action,
+          target,
+          batch_id,
+          parent_msg_id,
+          nil,
+          terminal_reason
+        )
     end
   end
 

@@ -34,7 +34,7 @@ defmodule Prism.FanoutBroadway.Batch do
         polled_at,
         enqueued_at,
         parent_message_id,
-        _payload_metadata,
+        payload_metadata,
         root_hub_id,
         shard_index,
         shard_count \\ nil,
@@ -45,6 +45,9 @@ defmodule Prism.FanoutBroadway.Batch do
     sequencer = Keyword.get(opts, :sequencer)
     skip_checkpoint_write = not Keyword.get(opts, :checkpoint_each, false)
     include_parent_message_id = Prism.Config.callback_include_parent_message_id?()
+    hub_id = non_empty(root_hub_id)
+    author_id = non_empty(is_map(payload_metadata) && Map.get(payload_metadata, "author_id"))
+    retry_meta = [hub_id: hub_id, author_id: author_id]
 
     queue_time = polled_at - enqueued_at
 
@@ -133,7 +136,10 @@ defmodule Prism.FanoutBroadway.Batch do
                            pf.delay_ms,
                            1,
                            parent_msg_id,
-                           :rate_limited
+                           :rate_limited,
+                           first_enqueued_at_ms: enqueued_at,
+                           hub_id: hub_id,
+                           author_id: author_id
                          ) do
                       :ok ->
                         {:pending, Map.put(target_info(target), "reason", "rate_limited")}
@@ -203,9 +209,11 @@ defmodule Prism.FanoutBroadway.Batch do
                   polled_at,
                   enqueued_at,
                   parent_message_id,
-                  preflight: single_pf.preflight,
-                  skip_checkpoint_write: skip_checkpoint_write,
-                  pre_encoded_body: pre_encoded_body
+                  [
+                    preflight: single_pf.preflight,
+                    skip_checkpoint_write: skip_checkpoint_write,
+                    pre_encoded_body: pre_encoded_body
+                  ] ++ retry_meta
                 )
               end)
 
@@ -224,7 +232,7 @@ defmodule Prism.FanoutBroadway.Batch do
                   polled_at,
                   enqueued_at,
                   parent_message_id,
-                  pre_encoded_body: pre_encoded_body
+                  [pre_encoded_body: pre_encoded_body] ++ retry_meta
                 )
               end)
 
@@ -247,9 +255,11 @@ defmodule Prism.FanoutBroadway.Batch do
                       polled_at,
                       enqueued_at,
                       parent_message_id,
-                      preflight: item.preflight,
-                      skip_checkpoint_write: skip_checkpoint_write,
-                      pre_encoded_body: pre_encoded_body
+                      [
+                        preflight: item.preflight,
+                        skip_checkpoint_write: skip_checkpoint_write,
+                        pre_encoded_body: pre_encoded_body
+                      ] ++ retry_meta
                     )
                   end)
                 else
@@ -262,7 +272,7 @@ defmodule Prism.FanoutBroadway.Batch do
                       polled_at,
                       enqueued_at,
                       parent_message_id,
-                      pre_encoded_body: pre_encoded_body
+                      [pre_encoded_body: pre_encoded_body] ++ retry_meta
                     )
                   end)
                 end
@@ -752,4 +762,7 @@ defmodule Prism.FanoutBroadway.Batch do
   end
 
   defp store_reply_index(_parent_message_id, _successes), do: :ok
+
+  defp non_empty(value) when is_binary(value) and value != "", do: value
+  defp non_empty(_value), do: nil
 end

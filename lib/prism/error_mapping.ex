@@ -24,6 +24,8 @@ defmodule Prism.ErrorMapping do
   def to_error_info(:server_error), do: {"server_error", "transient", %{}}
   def to_error_info(:network_error), do: {"network_error", "transient", %{}}
   def to_error_info(:rate_limited), do: {"rate_limited", "transient", %{}}
+  def to_error_info(:congestion_backoff), do: {"congestion_backoff", "transient", %{}}
+  def to_error_info(:retry_expired), do: {"retry_expired", "transient", %{}}
   def to_error_info(:task_crashed), do: {"task_crashed", "transient", %{}}
   def to_error_info(:permanent), do: {"permanent_error", "permanent", %{}}
 

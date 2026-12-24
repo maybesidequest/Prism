@@ -49,6 +49,16 @@ defmodule Prism.RateLimit.InvalidRequestTracker do
     GenServer.call(__MODULE__, :approaching)
   end
 
+  @doc """
+  Returns the remaining backoff duration in milliseconds when the in-window
+  invalid count is at or above the backpressure threshold, clamped to
+  `5_000..60_000` ms. Returns `0` otherwise.
+  """
+  @spec backoff_ms() :: non_neg_integer()
+  def backoff_ms do
+    GenServer.call(__MODULE__, :backoff_ms)
+  end
+
   # ---------------------------------------------------------------------------
   # GenServer callbacks
   # ---------------------------------------------------------------------------
@@ -77,6 +87,31 @@ defmodule Prism.RateLimit.InvalidRequestTracker do
   def handle_call(:approaching, _from, state) do
     threshold = Prism.Config.invalid_request_backpressure_threshold()
     {:reply, count_local() >= threshold, state}
+  end
+
+  @impl true
+  def handle_call(:backoff_ms, _from, state) do
+    now = System.monotonic_time(:millisecond)
+    window_ms = Prism.Config.invalid_request_window_ms()
+    threshold = Prism.Config.invalid_request_backpressure_threshold()
+    cutoff = now - window_ms
+
+    backoff =
+      if count_local(cutoff) >= threshold do
+        case oldest_in_window(cutoff) do
+          nil ->
+            0
+
+          oldest_ts ->
+            (oldest_ts + window_ms - now)
+            |> max(5_000)
+            |> min(60_000)
+        end
+      else
+        0
+      end
+
+    {:reply, backoff, state}
   end
 
   @impl true
@@ -121,7 +156,17 @@ defmodule Prism.RateLimit.InvalidRequestTracker do
   defp count_local do
     now = System.monotonic_time(:millisecond)
     window_ms = Prism.Config.invalid_request_window_ms()
-    cutoff = now - window_ms
+    count_local(now - window_ms)
+  end
+
+  defp count_local(cutoff) do
     :ets.select_count(@table_name, [{{:"$1"}, [{:>=, :"$1", cutoff}], [true]}])
+  end
+
+  defp oldest_in_window(cutoff) do
+    case :ets.select(@table_name, [{{:"$1"}, [{:>=, :"$1", cutoff}], [:"$1"]}], 1) do
+      {[oldest_ts], _cont} -> oldest_ts
+      :"$end_of_table" -> nil
+    end
   end
 end

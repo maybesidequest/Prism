@@ -138,6 +138,18 @@ defmodule Prism.Config do
   def message_not_found_max_retries,
     do: Application.get_env(:prism, :message_not_found_max_retries, 5)
 
+  @doc "Max retry attempts for rate-limited requests"
+  def rate_limit_max_retries,
+    do: Application.get_env(:prism, :rate_limit_max_retries, 8)
+
+  @doc "Max retry attempts for congestion backoff"
+  def congestion_max_retries,
+    do: Application.get_env(:prism, :congestion_max_retries, 8)
+
+  @doc "Maximum age of a non-delete retry before expiry (ms)"
+  def retry_max_age_ms,
+    do: Application.get_env(:prism, :retry_max_age_ms, 120_000)
+
   @doc "Threshold above which rate-limit defer triggers (ms)"
   def rate_limit_defer_threshold_ms,
     do: Application.get_env(:prism, :rate_limit_defer_threshold_ms, 10_000)

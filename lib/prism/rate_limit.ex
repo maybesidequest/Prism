@@ -120,10 +120,11 @@ defmodule Prism.RateLimit do
   @doc """
   Returns the remaining backoff duration in milliseconds.
 
-  Returns `0` when the worker is healthy (no active Cloudflare block).
+  Returns `0` when the worker is healthy (no active Cloudflare block and invalid
+  request count is below threshold).
   """
   @spec backoff_ms() :: non_neg_integer()
-  def backoff_ms, do: Backpressure.backoff_ms()
+  def backoff_ms, do: max(Backpressure.backoff_ms(), InvalidRequestTracker.backoff_ms())
 
   @doc """
   Resets Cloudflare backpressure after a successful delivery.

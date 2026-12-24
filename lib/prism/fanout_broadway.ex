@@ -313,13 +313,18 @@ defmodule Prism.FanoutBroadway do
             end
 
           hub_id = payload.hub_id
+          author_id = Map.get(metadata, "author_id")
 
           # The cancel flag means "the source message is gone, stop delivering it".
           # A delete batch is how those copies get removed, so it must never be
           # gated by it — the producer sets the flag on the same message_id right
           # after enqueueing the delete, which would cancel every delete.
-          if action != "delete" and parent_message_id != nil and parent_message_id != "" and
-               Prism.CancelChecker.cancelled?(parent_message_id) do
+          if action != "delete" and
+               Prism.CancelChecker.cancelled?(parent_message_id,
+                 hub_id: hub_id,
+                 author_id: author_id,
+                 enqueued_at_ms: enqueued_at
+               ) do
             Logger.info(
               "FanoutBroadway: skipping cancelled batch batch_id=#{batch_id} message_id=#{parent_message_id}"
             )

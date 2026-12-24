@@ -12,21 +12,15 @@ defmodule Prism.CongestionWindowTest do
       GenServer.stop(Prism.CongestionWindow)
     end
 
-    # Prune ETS table if exists
-    if :ets.info(:prism_4xx_budget) != :undefined do
-      :ets.delete(:prism_4xx_budget)
+    # Delete ETS tables if they exist
+    for table <- [:prism_4xx_budget, :prism_cwnd_state] do
+      if :ets.info(table) != :undefined do
+        :ets.delete(table)
+      end
     end
 
-    # Erase persistent terms
-    for key <- [
-          :prism_cwnd,
-          :prism_cwnd_cubic,
-          :prism_cwnd_safety,
-          :prism_cwnd_phase,
-          :prism_cwnd_w_max
-        ] do
-      :persistent_term.erase(key)
-    end
+    # Erase persistent term atomics ref (plus any legacy keys from older code)
+    :persistent_term.erase(:prism_cwnd_atomics)
 
     {:ok, _pid} = start_supervised(Prism.CongestionWindow)
 
@@ -165,5 +159,61 @@ defmodule Prism.CongestionWindowTest do
 
       assert CongestionWindow.count_4xx_in_window() == 25
     end
+  end
+
+  test "record_success, probe, and decrease do not write to persistent_term" do
+    before_terms = :persistent_term.get()
+    before_info = :persistent_term.info()
+
+    for rtt <- [50, 75, 120, 200, 90] do
+      CongestionWindow.record_success(rtt)
+    end
+
+    for _ <- 1..5, do: CongestionWindow.record_4xx("w_#{System.unique_integer([:positive])}")
+    send(Prism.CongestionWindow, :probe)
+    CongestionWindow.record_global_429()
+    send(Prism.CongestionWindow, :probe)
+    :sys.get_state(Prism.CongestionWindow)
+
+    assert :persistent_term.get() == before_terms
+    assert :persistent_term.info() == before_info
+
+    # Verify no legacy per-metric keys exist in persistent_term
+    term_keys = Map.new(before_terms) |> Map.keys()
+    assert :prism_cwnd_atomics in term_keys
+    refute :prism_cwnd_effective in term_keys
+    refute :prism_cwnd_cubic in term_keys
+    refute :prism_cwnd_safety in term_keys
+    refute :prism_cwnd_phase in term_keys
+    refute :prism_cwnd_w_max in term_keys
+    refute :prism_cwnd_4xx_count in term_keys
+    refute :prism_cwnd_estimated_rtt in term_keys
+
+    # Verify state actually updated in ETS and atomics
+    refute CongestionWindow.estimated_rtt() == 100.0
+    assert CongestionWindow.budget_count() == 5
+    assert CongestionWindow.window_size() < 200
+    assert CongestionWindow.cubic_window() < 200.0
+    assert CongestionWindow.phase() in [:concave, :convex, :tcp_friendly]
+  end
+
+  test "observability readers return safe defaults when tables and atomics are absent" do
+    stop_supervised!(Prism.CongestionWindow)
+    :persistent_term.erase(:prism_cwnd_atomics)
+
+    for table <- [:prism_4xx_budget, :prism_cwnd_state] do
+      if :ets.info(table) != :undefined, do: :ets.delete(table)
+    end
+
+    assert CongestionWindow.window_size() == Prism.Config.cwnd_initial()
+    assert CongestionWindow.cubic_window() == Prism.Config.cwnd_initial() * 1.0
+    assert CongestionWindow.safety_window() == Prism.Config.cwnd_max() * 1.0
+    assert CongestionWindow.phase() == :slow_start
+    assert CongestionWindow.w_max() == Prism.Config.cwnd_initial() * 1.0
+    assert CongestionWindow.budget_count() == 0
+    assert CongestionWindow.estimated_rtt() == 100.0
+    assert CongestionWindow.in_flight() == 0
+    assert CongestionWindow.acquire() == :ok
+    assert CongestionWindow.release() == :ok
   end
 end
